@@ -1,4 +1,4 @@
-# 7WD v1 — agent sanity check
+# 7WD v1
 
 **Authority:** [`CSNETWK MP 7WD.pdf`](./CSNETWK%20MP%207WD.pdf) pp. 1–5 = course requirements; pp. 6–28 = RFC 7WD-1. [`Card Database 7WD.pdf`](./Card%20Database%207WD.pdf) = exact card/board names, effects, costs, chains and counts. Section numbers below refer to the RFC. This is a lookup sheet; consult §8.3 for exact JSON schemas. Implementation choices live in [the roadmap](./IMPLEMENTATION_PLAN.md), not in the spec.
 
