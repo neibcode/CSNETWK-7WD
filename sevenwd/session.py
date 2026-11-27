@@ -1,17 +1,22 @@
 """Manifest-based HELLO discovery and chat."""
 
+import secrets
 import time
+from hashlib import sha256
 
 from .lobby import JOIN_TIMEOUT, MIN_PLAYERS
 from .protocol import MessageType as M
+from .setup import build_deck, deal_age, derive_ring, derive_seed, select_guilds, wonder_assignments
 from .transport import Transport
 
 
 COMMANDS = "Commands: peers, dm <peer-id> <text>, say <text>, verbose on|off, quit"
+SEED_TIMEOUT = 10
 
 
 class Session:
-    def __init__(self, session_id, peer_id, manifest, emit, output, *, clock=time.monotonic):
+    def __init__(self, session_id, peer_id, manifest, emit, output, *, clock=time.monotonic,
+                 catalog=None, both_sides=False):
         self.peer_id = peer_id
         self.manifest = manifest
         self.output = output
@@ -21,6 +26,13 @@ class Session:
         self.deadline = clock() + JOIN_TIMEOUT
         self.established = False
         self.closed = False
+        self.catalog = catalog
+        self.both_sides = both_sides
+        self.setup_phase = None
+        self.setup_deadline = 0
+        self.seed_messages = {kind: {} for kind in (M.SEED_COMMIT, M.SEED_REVEAL, M.RING_CONFIRM)}
+        self.ring = ()
+        self.hand = ()
         self.transport = Transport(session_id, peer_id, {i: m.endpoint for i, m in manifest.items()},
                                    emit, clock=clock)
         output("Manifest " + self._describe(manifest))
@@ -40,13 +52,80 @@ class Session:
         self.transport.channels.pop(peer_id)
         self.output(f"Peer {peer_id} disconnected.")
 
-    def _establish(self):
+    def _establish(self, now):
         self.established = True
         self.output("Session established. " + COMMANDS)
+        if self.catalog is not None:
+            self.nonce = secrets.token_bytes(32)
+            self.setup_phase, self.setup_deadline = M.SEED_COMMIT, now + SEED_TIMEOUT
+            self._broadcast_setup(M.SEED_COMMIT, {"commitment": sha256(self.nonce).hexdigest()})
+            self._advance_setup(now)
+
+    def _broadcast_setup(self, kind, body):
+        self.seed_messages[kind][self.peer_id] = body
+        self.transport.broadcast(kind, body)
+
+    def _setup_error(self, code, peer_id, detail):
+        self.output(f"{code} from peer {peer_id}: {detail}")
+        # No seat exists during commit/reveal; use the zero-based manifest index.
+        seat = self.ring.index(peer_id) if self.ring else peer_id - 1
+        self.transport.broadcast(M.ERROR, {"code": code, "offending_peer": seat, "detail": detail})
+
+    def _advance_setup(self, now):
+        while not self.closed and self.setup_phase in self.seed_messages:
+            kind = self.setup_phase
+            messages = self.seed_messages[kind]
+            if kind == M.RING_CONFIRM:
+                for peer_id in sorted(self.live & messages.keys()):
+                    if any(messages[peer_id][key] != value for key, value in self.wonders[peer_id].items()):
+                        self._setup_error("RING_MISMATCH", peer_id, "Seat or Wonder differs from local derivation")
+                        self.close("PROTOCOL_VIOLATION", "Opening deal aborted: ring mismatch.")
+                        return
+            missing = self.live - messages.keys()
+            if missing and now < self.setup_deadline:
+                return
+            if kind == M.RING_CONFIRM and missing:
+                for peer_id in sorted(missing):
+                    self._setup_error("TIMEOUT", peer_id, "Missing RING_CONFIRM")
+                self.close("TIMEOUT", "Opening deal aborted: ring confirmation timed out.")
+                return
+            for peer_id in sorted(missing):
+                self._setup_error("TIMEOUT", peer_id, f"Missing {kind.name}")
+                self._remove(peer_id)
+            if kind == M.SEED_REVEAL:
+                commits = self.seed_messages[M.SEED_COMMIT]
+                nonces = {i: bytes.fromhex(messages[i]["nonce"]) for i in self.live}
+                for peer_id, nonce in sorted(nonces.items()):
+                    if sha256(nonce).hexdigest() != commits[peer_id]["commitment"]:
+                        self._setup_error("COMMITMENT_MISMATCH", peer_id, "Seed reveal differs from commitment")
+                        self._remove(peer_id)
+            if len(self.live) < MIN_PLAYERS:
+                self.close("QUORUM_LOST", "Opening deal aborted: fewer than three live peers.")
+                return
+            if kind == M.SEED_COMMIT:
+                self.setup_phase, self.setup_deadline = M.SEED_REVEAL, now + SEED_TIMEOUT
+                self._broadcast_setup(M.SEED_REVEAL, {"nonce": self.nonce.hex()})
+            elif kind == M.SEED_REVEAL:
+                self.seed = derive_seed({i: nonces[i] for i in self.live})
+                self.ring = derive_ring(self.seed, self.live)
+                boards = wonder_assignments(self.seed, self.catalog.boards, len(self.live),
+                                            both_sides=self.both_sides)
+                self.wonders = {i: {"seat": seat, "wonder_board": board, "wonder_side": side}
+                                for seat, (i, (board, side)) in enumerate(zip(self.ring, boards, strict=True))}
+                self.guilds = select_guilds(self.seed, self.catalog.guilds, len(self.live))
+                self.setup_phase, self.setup_deadline = M.RING_CONFIRM, now + SEED_TIMEOUT
+                self._broadcast_setup(M.RING_CONFIRM, self.wonders[self.peer_id])
+            else:
+                deck = build_deck(1, len(self.ring), counts=self.catalog.counts)
+                self.hand = deal_age(deck, self.seed, 1)[self.ring.index(self.peer_id)]
+                self.setup_phase = "ready"
+                self.output("Age I hand: " + ", ".join(self.hand))
 
     def on_message(self, packet, source, now):
         if not self.established and now >= self.deadline:
             self.tick(now)
+        if now >= self.setup_deadline:
+            self._advance_setup(now)
         if self.closed:
             return
         for message in self.transport.on_packet(packet, source, now):
@@ -61,11 +140,17 @@ class Session:
                 if len(self.live) < MIN_PLAYERS:
                     self.close("QUORUM_LOST", "Session aborted: fewer than three live peers.")
                     return
+                if self.setup_phase == M.RING_CONFIRM:
+                    self.close("PROTOCOL_VIOLATION", "Opening deal aborted: peer left during ring confirmation.")
+                    return
+            elif kind in self.seed_messages and self.catalog is not None:
+                self.seed_messages[kind].setdefault(sender, body)
             elif kind in (M.DIRECT_MESSAGE, M.GROUP_MESSAGE) and sender in self.hello:
                 label = "DM" if kind == M.DIRECT_MESSAGE else "Group"
                 self.output(f"{label} from {sender} ({self.manifest[sender].name!r}): {body['text']!r}")
         if not self.established and self._connected() == self.live:
-            self._establish()
+            self._establish(now)
+        self._advance_setup(now)
 
     def tick(self, now):
         if self.closed:
@@ -78,7 +163,8 @@ class Session:
             if len(self.live) < MIN_PLAYERS:
                 self.close("QUORUM_LOST", "Join timed out: fewer than three live peers.")
             else:
-                self._establish()
+                self._establish(now)
+        self._advance_setup(now)
 
     def close(self, reason="USER_QUIT", status="Session closed."):
         if not self.closed:

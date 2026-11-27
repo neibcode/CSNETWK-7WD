@@ -11,6 +11,7 @@ from threading import Thread
 from .lobby import Lobby, room_id
 from .protocol import Packet, encode
 from .session import COMMANDS, Session
+from .setup import load_database
 from .transport import BROADCAST, LOBBY_PORT, receive_datagram, send_datagram
 
 
@@ -27,6 +28,8 @@ def main():
     parser.add_argument("--name", required=True)
     parser.add_argument("--room", required=True)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--both-sides", action="store_true",
+                        help="derive Wonder sides A/B; all peers in the room must use this option")
     args = parser.parse_args()
     session_id = room_id(args.room)
     lobby_id = secrets.token_hex(16)
@@ -46,10 +49,10 @@ def main():
         presence = {"lobby_peer_id": lobby_id, "display_name": args.name, "host": host, "port": port}
         commands = Queue()
         Thread(target=_read_commands, args=(commands,), daemon=True).start()
-        _run(lobby, game, session_id, presence, commands, args.verbose)
+        _run(lobby, game, session_id, presence, commands, args.verbose, args.both_sides)
 
 
-def _run(lobby, game, session_id, presence, commands, verbose):
+def _run(lobby, game, session_id, presence, commands, verbose, both_sides):
     def send(raw, endpoint):
         return send_datagram(game, raw, endpoint, verbose)
 
@@ -60,6 +63,7 @@ def _run(lobby, game, session_id, presence, commands, verbose):
         print(text, flush=True)
 
     discovery = Lobby(session_id, presence, broadcast, time.monotonic())
+    catalog = load_database().setup_catalog()
     session = None
     output(discovery.status)
 
@@ -105,7 +109,8 @@ def _run(lobby, game, session_id, presence, commands, verbose):
                 if session is None and discovery.manifest is not None:
                     peer_id = next(i for i, member in discovery.manifest.items()
                                    if member.lobby_id == discovery.own_id)
-                    session = Session(session_id, peer_id, discovery.manifest, send, output)
+                    session = Session(session_id, peer_id, discovery.manifest, send, output,
+                                      catalog=catalog, both_sides=both_sides)
                 elif was_seeking and not discovery.seeking:
                     output(discovery.status)
             elif session is not None:

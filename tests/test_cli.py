@@ -3,9 +3,12 @@ import subprocess
 import sys
 import time
 import unittest
+from collections import Counter
 from queue import Empty, Queue
 from threading import Thread
 from uuid import uuid4
+
+from sevenwd.setup import build_deck
 
 
 class WindowsPacketPathTests(unittest.TestCase):
@@ -41,6 +44,20 @@ class WindowsPacketPathTests(unittest.TestCase):
                 ))
         self.assertEqual(len(manifests), 1)
         self.assertEqual(set(ids.values()), {"1", "2", "3"})
+        dealt = Counter()
+        for name, (_, lines) in peers.items():
+            trace = traces[name]
+            self._wait_for(lines, trace, lambda line: line.startswith("Age I hand: "))
+            hand = next(line.removeprefix("Age I hand: ").split(", ")
+                        for line in trace if line.startswith("Age I hand: "))
+            self.assertEqual(len(hand), 7)
+            dealt.update(hand)
+            for kind in ("SEED_COMMIT", "SEED_REVEAL", "RING_CONFIRM"):
+                for other in peers.keys() - {name}:
+                    self.assertTrue(any(line.startswith(f"RX {endpoints[other]} {kind} ")
+                                        for line in trace))
+            self.assertFalse(any(" HAND_PASS " in line for line in trace))
+        self.assertEqual(dealt, Counter(build_deck(1, 3)))
 
         alice, alice_lines = peers["Alice"]
         alice.stdin.write(f"dm {ids['Bob']} just for Bob\nsay hello everyone\npeers\n")

@@ -1,0 +1,86 @@
+{
+  "Alexandria": {
+    "A": {"resource":"GLASS","stages":[
+      {"cost":{"STONE":2},"effects":{"vp":3}},
+      {"cost":{"ORE":2},"effects":{"production":[["WOOD","STONE","ORE","CLAY"]],"tradable":false}},
+      {"cost":{"GLASS":2},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"GLASS","stages":[
+      {"cost":{"CLAY":2},"effects":{"production":[["WOOD","STONE","ORE","CLAY"]],"tradable":false}},
+      {"cost":{"WOOD":2},"effects":{"production":[["GLASS","PAPYRUS","TEXTILE"]],"tradable":false}},
+      {"cost":{"STONE":3},"effects":{"vp":7}}
+    ]}
+  },
+  "Babylon": {
+    "A": {"resource":"CLAY","stages":[
+      {"cost":{"CLAY":2},"effects":{"vp":3}},
+      {"cost":{"WOOD":3},"effects":{"science":"ANY"}},
+      {"cost":{"CLAY":4},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"CLAY","stages":[
+      {"cost":{"CLAY":1,"TEXTILE":1},"effects":{"vp":3}},
+      {"cost":{"WOOD":2,"GLASS":1},"effects":{"ability":"PLAY_LAST_CARD"}},
+      {"cost":{"CLAY":3,"PAPYRUS":1},"effects":{"science":"ANY"}}
+    ]}
+  },
+  "Ephesos": {
+    "A": {"resource":"PAPYRUS","stages":[
+      {"cost":{"STONE":2},"effects":{"vp":3}},
+      {"cost":{"WOOD":2},"effects":{"coins":9}},
+      {"cost":{"PAPYRUS":2},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"PAPYRUS","stages":[
+      {"cost":{"STONE":2},"effects":{"vp":2,"coins":4}},
+      {"cost":{"WOOD":2},"effects":{"vp":3,"coins":4}},
+      {"cost":{"GLASS":1,"PAPYRUS":1,"TEXTILE":1},"effects":{"vp":5,"coins":4}}
+    ]}
+  },
+  "Gizah": {
+    "A": {"resource":"STONE","stages":[
+      {"cost":{"STONE":2},"effects":{"vp":3}},
+      {"cost":{"WOOD":3},"effects":{"vp":5}},
+      {"cost":{"STONE":4},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"STONE","stages":[
+      {"cost":{"WOOD":2},"effects":{"vp":3}},
+      {"cost":{"STONE":3},"effects":{"vp":5}},
+      {"cost":{"CLAY":3},"effects":{"vp":5}},
+      {"cost":{"STONE":4,"PAPYRUS":1},"effects":{"vp":7}}
+    ]}
+  },
+  "Halikarnassus": {
+    "A": {"resource":"TEXTILE","stages":[
+      {"cost":{"CLAY":2},"effects":{"vp":3}},
+      {"cost":{"ORE":3},"effects":{"ability":"PLAY_DISCARDED"}},
+      {"cost":{"TEXTILE":2},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"TEXTILE","stages":[
+      {"cost":{"ORE":2},"effects":{"vp":2,"ability":"PLAY_DISCARDED"}},
+      {"cost":{"CLAY":3},"effects":{"vp":1,"ability":"PLAY_DISCARDED"}},
+      {"cost":{"GLASS":1,"PAPYRUS":1,"TEXTILE":1},"effects":{"ability":"PLAY_DISCARDED"}}
+    ]}
+  },
+  "Olympia": {
+    "A": {"resource":"WOOD","stages":[
+      {"cost":{"WOOD":2},"effects":{"vp":3}},
+      {"cost":{"STONE":2},"effects":{"ability":"ONE_FREE_PER_AGE"}},
+      {"cost":{"ORE":2},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"WOOD","stages":[
+      {"cost":{"WOOD":2},"effects":{"discount":{"resources":["WOOD","ORE","STONE","CLAY"],"neighbors":["left","right"],"price":1}}},
+      {"cost":{"STONE":2},"effects":{"vp":5}},
+      {"cost":{"ORE":2,"TEXTILE":1},"effects":{"ability":"COPY_GUILD"}}
+    ]}
+  },
+  "Rhodos": {
+    "A": {"resource":"ORE","stages":[
+      {"cost":{"WOOD":2},"effects":{"vp":3}},
+      {"cost":{"CLAY":3},"effects":{"shields":2}},
+      {"cost":{"ORE":4},"effects":{"vp":7}}
+    ]},
+    "B": {"resource":"ORE","stages":[
+      {"cost":{"STONE":3},"effects":{"vp":3,"shields":1,"coins":3}},
+      {"cost":{"ORE":4},"effects":{"vp":4,"shields":1,"coins":4}}
+    ]}
+  }
+}

@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 from sevenwd.lobby import Member
 from sevenwd.protocol import MessageType as M, Packet, decode
 from sevenwd.session import Session
+from sevenwd.setup import SetupCatalog
 
 
 class SessionTests(unittest.TestCase):
@@ -110,3 +112,104 @@ class SessionTests(unittest.TestCase):
         a.on_command("say still reaching peer three")
         self.assertEqual([to for _, to in self.wire], [manifest[3].endpoint])
         self.assertIn("Reliable channel to peer 2 failed.", self.output[1])
+
+
+class OpeningDealTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.wire = []
+        self.sent = []
+        self.manifest = {i: Member(f"{i:032x}", f"Peer {i}", ("127.0.0.1", 10000 + i), None)
+                         for i in range(1, 5)}
+        counts = dict.fromkeys("ABCDEFGHIJKLMNOPQRSTU", (1,) * 5)
+        counts["V"] = (0, 7, 14, 21, 28)
+        self.catalog = SetupCatalog({1: counts}, tuple("ABCDEFG"), tuple("abcdefghij"))
+
+    def make_peers(self, count):
+        manifest = {i: self.manifest[i] for i in range(1, count + 1)}
+
+        def emit(raw, endpoint):
+            item = (decode(raw), endpoint[1] - 10000)
+            self.wire.append(item)
+            self.sent.append(item)
+
+        peers = {}
+        for i in manifest:
+            # Draw the nonce when the session enters the ceremony, not on construction.
+            peers[i] = Session(bytes(16), i, manifest, emit, lambda text: None,
+                               clock=lambda: self.now, catalog=self.catalog)
+        return peers
+
+    def exchange(self, peers, *, reverse=False, exclude=None):
+        for step in range(12):
+            while self.wire:
+                packet, dest = self.wire.pop(-1 if reverse else 0)
+                if exclude is None or not exclude(packet):
+                    with patch("sevenwd.session.secrets.token_bytes", return_value=bytes([dest]) * 32):
+                        peers[dest].on_message(packet, self.manifest[packet.sender_id].endpoint, self.now)
+            self.now += 0.06
+            for peer in peers.values():
+                peer.tick(self.now)
+
+    def test_three_peers_deal_the_same_fixture_with_different_delivery_orders(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                peers = self.make_peers(3)
+                self.exchange(peers, reverse=reverse)
+                self.assertEqual({i: "".join(p.hand) for i, p in peers.items()},
+                                 {1: "MLHSPUT", 2: "NFKDCGJ", 3: "BQIAERO"})
+                self.assertEqual({p.ring for p in peers.values()}, {(3, 2, 1)})
+                allowed = {0, M.HELLO, M.HELLO_ACK, M.SEED_COMMIT, M.SEED_REVEAL, M.RING_CONFIRM}
+                self.assertLessEqual({p.kind for p, _ in self.sent}, allowed)
+
+    def test_missing_commit_expires_without_revealing_below_quorum(self):
+        peers = self.make_peers(3)
+        self.exchange(peers, exclude=lambda p: p.sender_id == 3 and p.kind == M.SEED_COMMIT)
+        before = {p.kind for p, _ in self.sent if p.sender_id == 1}
+        self.assertNotIn(M.SEED_REVEAL, before)
+        for peer in peers.values():
+            peer.tick(11)
+        self.assertTrue(peers[1].closed)
+        self.assertEqual(peers[1].hand, ())
+
+    def test_bad_reveal_emits_commitment_mismatch(self):
+        peers = self.make_peers(3)
+        self.exchange(peers, exclude=lambda p: p.sender_id == 3 and p.kind == M.SEED_REVEAL)
+        for target in (1, 2):
+            peers[target].on_message(Packet(M.SEED_REVEAL, 0, bytes(16), 3, 4, 0,
+                                             {"nonce": "00" * 32}), self.manifest[3].endpoint, self.now)
+        self.assertTrue(peers[1].closed)
+        self.assertIn("COMMITMENT_MISMATCH",
+                      [p.payload["code"] for p, _ in self.sent if p.kind == M.ERROR])
+
+    def test_wrong_ring_confirmation_stops_dealing(self):
+        peers = self.make_peers(3)
+        self.exchange(peers, exclude=lambda p: p.sender_id == 3 and p.kind == M.RING_CONFIRM)
+        peers[1].on_message(Packet(M.RING_CONFIRM, 0, bytes(16), 3, 5, 0,
+                                   {"seat": 0, "wonder_board": "F", "wonder_side": "A"}),
+                            self.manifest[3].endpoint, self.now)
+        self.assertTrue(peers[1].closed)
+        self.assertEqual(peers[1].hand, ())
+        self.assertIn("RING_MISMATCH", [p.payload["code"] for p, _ in self.sent if p.kind == M.ERROR])
+
+    def test_ring_mismatch_reported_without_waiting_for_other_confirmations(self):
+        peers = self.make_peers(4)
+        self.exchange(peers, exclude=lambda p: p.kind == M.RING_CONFIRM and p.sender_id in (3, 4))
+        peers[1].on_message(Packet(M.RING_CONFIRM, 0, bytes(16), 3, 5, 0,
+                                   {"seat": 6, "wonder_board": "F", "wonder_side": "A"}),
+                            self.manifest[3].endpoint, self.now)
+        self.assertTrue(peers[1].closed)
+        self.assertIn("RING_MISMATCH", [p.payload["code"] for p, _ in self.sent if p.kind == M.ERROR])
+
+    def test_reveal_timeout_keeps_three_contributors(self):
+        peers = self.make_peers(4)
+        self.exchange(peers, exclude=lambda p: p.sender_id == 4 and p.kind == M.SEED_REVEAL)
+        self.assertFalse(peers[1].ring)
+        self.now = 11
+        for i in (1, 2, 3):
+            peers[i].tick(self.now)
+        self.exchange(peers, exclude=lambda p: p.sender_id == 4)
+        for i in (1, 2, 3):
+            self.assertEqual(peers[i].live, {1, 2, 3})
+            self.assertEqual(peers[i].ring, (3, 2, 1))
+            self.assertEqual(len(peers[i].hand), 7)
