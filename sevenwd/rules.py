@@ -17,7 +17,7 @@ DISCARD_COINS = 3
 STARTING_COINS = 3
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class ResourcePurchase:
     """One neighbor purchase line item within a build payment."""
 
