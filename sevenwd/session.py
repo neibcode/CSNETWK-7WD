@@ -1,23 +1,29 @@
-"""Manifest-based HELLO discovery, chat, seeding, and full 3-Age draft loop."""
+"""Manifest-based HELLO discovery, chat, seeding, and draft turns."""
 
-import inspect
 import secrets
 import time
 from hashlib import sha256
 
+from .failures import IncidentTracker
 from .lobby import JOIN_TIMEOUT, MIN_PLAYERS
 from .protocol import MessageType as M
 from .rules import (
     ActionChoice,
     PaymentPlan,
+    ResourcePurchase,
     apply_action,
     available_resource_qty,
-    card_info,
     create_snapshot,
     legal_actions,
     neighbor_seat,
     payment_from_wire,
-    purchase_options,
+)
+from .scoring import (
+    age_shields,
+    diff_categories,
+    final_result,
+    resolve_military,
+    score_player,
 )
 from .setup import (
     build_deck,
@@ -31,10 +37,14 @@ from .setup import (
 from .transport import Transport
 
 
-COMMANDS = "Commands: peers, dm <peer-id> <text>, say <text>, choices, play <n>, verbose on|off, quit"
+COMMANDS = "Commands: peers, dm <peer-id> <text>, say <text>, verbose on|off, quit"
 SEED_TIMEOUT = 10
 TRADE_QUERY_TIMEOUT = 1.0
-
+# Provisional: confirm against RFC §10.
+AGE_END_TIMEOUT = 10
+SCORE_TIMEOUT = 10
+TURN_TIMEOUT = 60      # one barrier window; two consecutive missed windows = departure candidate
+PROBE_TIMEOUT = 1.0    # per PING; at most two PINGs per incident
 
 def neighbor(seat, direction, live_seats):
     """Return the adjacent live seat ('left' or 'right') without renumbering."""
@@ -48,7 +58,6 @@ def card_commitment(card_id, action, nonce):
 
 
 def _pass_direction(age):
-    """Ages I and III pass left; Age II passes right."""
     return "right" if age == 2 else "left"
 
 
@@ -58,7 +67,6 @@ class Session:
         self.peer_id = peer_id
         self.manifest = manifest
         self.output = output
-        self.clock = clock
         self.live = set(manifest)
         self.hello = set()
         self.hello_ack = set()
@@ -74,12 +82,11 @@ class Session:
         self.ring = ()
         self.hand = ()
 
-        # Full 3-Age draft state (Tasks 10-12)
+        # Draft turn state (Task 10)
         self.age = 1
         self.turn = 1
         self.snapshot = None
         self.public_log = []
-        self.set_aside_cards = []
         self.pending_choice = None
         self.turn_commits = {}
         self.turn_reveals = {}
@@ -87,14 +94,28 @@ class Session:
         self.turn_resolved = False
         self.outbound_pass_sent = False
         self.inbound_pass = None
-        self.staged_draft = {}
 
-        # Neighbor trade state (Task 11)
-        self._latest_offers = {}
-        self._private_trades = {}
-        self.private_trade_log = []
-        self._pending_trade = None
-        self._current_choices = []
+        # Age end, scoring and failure state (tasks 13-14)
+        self.clock = clock
+        self.now = clock()
+        self.stage = "draft"  # draft -> age_end -> scoring -> ending -> done
+        self.stage_deadline = None
+        self.turn_started = None
+        self.missed_windows = {}
+        self.future = []
+        self.age_end = {}
+        self.military_resolved = set()
+        self.scoring_snapshot = None
+        self.score_expected = {}
+        self.score_reports = {}
+        self.game_ends = {}
+        self.result = None
+        self.game_end_sent = False
+        self.incidents = IncidentTracker()
+        self.own_incident = {}
+        self.probes = {}
+        self.alive_incidents = set()
+        self.failed_channels = set()
 
         self.transport = Transport(session_id, peer_id, {i: m.endpoint for i, m in manifest.items()},
                                    emit, clock=clock)
@@ -111,16 +132,6 @@ class Session:
     def live_seats(self):
         return tuple(idx for idx, pid in enumerate(self.ring) if pid in self.live)
 
-    def _seat_of(self, peer_id):
-        return self.ring.index(peer_id) if peer_id in self.ring else None
-
-    def _live_neighbors(self):
-        if self.seat is None:
-            return set()
-        left = neighbor_seat(self.seat, "left", self.live_seats)
-        right = neighbor_seat(self.seat, "right", self.live_seats)
-        return {s for s in (left, right) if s is not None}
-
     def _describe(self, ids):
         return ", ".join(f"{i}={self.manifest[i].name!r}@{self.manifest[i].endpoint[0]}:"
                          f"{self.manifest[i].endpoint[1]}" for i in sorted(ids))
@@ -129,11 +140,31 @@ class Session:
         return {self.peer_id} | (self.hello & self.hello_ack & self.live)
 
     def _remove(self, peer_id):
+        """Global removal. The seat is skipped, never renumbered."""
+        if peer_id not in self.live:
+            return
         self.live.remove(peer_id)
-        self.transport.channels.pop(peer_id)
+        self.transport.channels.pop(peer_id, None)
+        self.incidents.forget(peer_id)
+        for key in [k for k in self.probes if k[0] == peer_id]:
+            del self.probes[key]
+        self.missed_windows.pop(peer_id, None)
         if self.snapshot is not None:
             self.snapshot.live_seats = self.live_seats
         self.output(f"Peer {peer_id} disconnected.")
+
+    def _after_removal(self, now):
+        """Abort below quorum; otherwise let every barrier re-check against the smaller live set."""
+        if self.closed:
+            return
+        if len(self.live) < MIN_PLAYERS:
+            self.close("QUORUM_LOST", "Session aborted: fewer than three live peers.")
+            return
+        if self.setup_phase == M.RING_CONFIRM:
+            self.close("PROTOCOL_VIOLATION", "Opening deal aborted: peer left during ring confirmation.")
+            return
+        self._advance_draft()
+        self._advance_game(now)
 
     def _establish(self, now):
         self.established = True
@@ -148,10 +179,17 @@ class Session:
         self.seed_messages[kind][self.peer_id] = body
         self.transport.broadcast(kind, body)
 
-    def _setup_error(self, code, peer_id, detail):
+    def _emit_error(self, code, peer_id, detail, incident_id=None):
+        """Single point that logs and broadcasts every ERROR (all seven RFC codes)."""
         self.output(f"{code} from peer {peer_id}: {detail}")
+        # No seat exists during commit/reveal; use the zero-based manifest index.
         seat = self.ring.index(peer_id) if self.ring else peer_id - 1
-        self.transport.broadcast(M.ERROR, {"code": code, "offending_peer": seat, "detail": detail})
+        body = {"code": code, "offending_peer": seat, "detail": detail}
+        if incident_id is not None:
+            body["incident_id"] = incident_id
+        self.transport.broadcast(M.ERROR, body)
+
+    _setup_error = _emit_error
 
     def _init_draft_snapshot(self):
         db = self.db
@@ -168,38 +206,6 @@ class Session:
                for board, side in wonders_by_seat.values()):
             self.db = db
             self.snapshot = create_snapshot(wonders_by_seat, db=db, age=self.age, turn=self.turn)
-
-    def _build_age_deck(self, age):
-        params = inspect.signature(build_deck).parameters
-        if "guilds" in params:
-            guilds = getattr(self, "guilds", ()) if age == 3 else ()
-            return build_deck(age, len(self.ring), counts=self.catalog.counts, guilds=guilds)
-        return build_deck(age, len(self.ring), counts=self.catalog.counts)
-
-    def _refresh_choices(self):
-        if self.snapshot is not None and self.hand and self.seat is not None:
-            self._current_choices = legal_actions(self.hand, self.snapshot, self.seat)
-        else:
-            self._current_choices = [ActionChoice("DISCARD", c) for c in self.hand]
-
-    def format_choices(self):
-        """Return a numbered string of affordable actions for the current hand."""
-        self._refresh_choices()
-        lines = [f"Age {self.age} Turn {self.turn} choices:"]
-        for idx, ch in enumerate(self._current_choices, start=1):
-            if ch.action == "DISCARD":
-                lines.append(f"  {idx}. DISCARD {ch.card_id} (+3 coins)")
-            elif ch.action == "WONDER_STAGE":
-                lines.append(
-                    f"  {idx}. WONDER_STAGE {ch.stage_index + 1} with {ch.card_id} "
-                    f"(cost {ch.payment.total_coins} coins)"
-                )
-            else:
-                lines.append(
-                    f"  {idx}. BUILD {ch.card_id} [{ch.payment.method}] "
-                    f"(cost {ch.payment.total_coins} coins)"
-                )
-        return "\n".join(lines)
 
     def _advance_setup(self, now):
         while not self.closed and self.setup_phase in self.seed_messages:
@@ -246,427 +252,192 @@ class Session:
                 self.setup_phase, self.setup_deadline = M.RING_CONFIRM, now + SEED_TIMEOUT
                 self._broadcast_setup(M.RING_CONFIRM, self.wonders[self.peer_id])
             else:
-                deck = self._build_age_deck(1)
+                deck = build_deck(1, len(self.ring), counts=self.catalog.counts)
                 self.hand = deal_age(deck, self.seed, 1)[self.ring.index(self.peer_id)]
                 self.age, self.turn = 1, 1
                 self._init_draft_snapshot()
                 self.setup_phase = "ready"
-                self._refresh_choices()
                 self.output("Age I hand: " + ", ".join(self.hand))
-                self._drain_staged_draft()
-                self._advance_draft()
 
-    # --- Neighbor commerce (Task 11) ---
+    # --- Draft turn methods (Task 10) ---
 
-    def _on_trade_message(self, peer_id, kind, body, now):
-        if self.setup_phase != "ready" or self.snapshot is None:
-            self._setup_error("OUT_OF_PHASE", peer_id, f"Unexpected {kind.name} outside active draft")
-            return
-        sender_seat = self._seat_of(peer_id)
-        if sender_seat not in self._live_neighbors():
-            self._setup_error("OUT_OF_PHASE", peer_id, f"Trade message from non-neighbor seat {sender_seat}")
-            return
-
-        if kind == M.RESOURCE_QUERY:
-            res = body["resource"]
-            qty_avail = available_resource_qty(self.snapshot, self.seat, res)
-            direction = "left" if neighbor_seat(sender_seat, "left", self.live_seats) == self.seat else "right"
-            price = self.snapshot.players[sender_seat].trade_price(direction, res)
-            self.transport.send_to(
-                peer_id,
-                M.RESOURCE_OFFER,
-                {"resource": res, "qty_available": qty_avail, "price_per_unit": price},
-            )
-            return
-
-        if kind == M.RESOURCE_OFFER:
-            res = body["resource"]
-            self._latest_offers[(sender_seat, res)] = (body["qty_available"], body["price_per_unit"])
-            self._check_pending_trade(now)
-            return
-
-        if kind == M.RESOURCE_BUY:
-            key = (sender_seat, self.seat, body["resource"], body["qty"])
-            if key not in self._private_trades:
-                self._private_trades[key] = body["coins"]
-                self.private_trade_log.append(
-                    {
-                        "age": self.age,
-                        "turn": self.turn,
-                        "buyer_seat": sender_seat,
-                        "seller_seat": self.seat,
-                        "resource": body["resource"],
-                        "qty": body["qty"],
-                        "coins": body["coins"],
-                    }
-                )
-
-    def _start_trade_for_choice(self, choice, fallback_plans, now):
-        self._pending_trade = {
-            "choice": choice,
-            "fallbacks": list(fallback_plans),
-            "queries": {},
-        }
-        for item in choice.payment.resources_bought:
-            key = (item.from_seat, item.resource)
-            self._pending_trade["queries"][key] = {
-                "qty": item.qty,
-                "price": item.unit_price,
-                "sent_at": now,
-                "retries": 0,
-            }
-            self.transport.send_to(
-                self.ring[item.from_seat],
-                M.RESOURCE_QUERY,
-                {"resource": item.resource, "qty": item.qty},
-            )
-
-    def _check_pending_trade(self, now):
-        trade = self._pending_trade
-        if trade is None:
-            return
-        all_ready = True
-        for (n_seat, res), req in trade["queries"].items():
-            offer = self._latest_offers.get((n_seat, res))
-            if offer is None:
-                all_ready = False
-                continue
-            qty_avail, price = offer
-            if qty_avail < req["qty"] or price > req["price"]:
-                self._advance_trade_fallback(now)
-                return
-        if all_ready:
-            choice = trade["choice"]
-            for item in choice.payment.resources_bought:
-                key = (self.seat, item.from_seat, item.resource, item.qty)
-                self._private_trades[key] = item.coins
-                self.transport.send_to(
-                    self.ring[item.from_seat],
-                    M.RESOURCE_BUY,
-                    {"resource": item.resource, "qty": item.qty, "coins": item.coins},
-                )
-            self._pending_trade = None
-            self._commit_choice(choice)
-
-    def _tick_trade(self, now):
-        trade = self._pending_trade
-        if trade is None:
-            return
-        for (n_seat, res), req in trade["queries"].items():
-            if (n_seat, res) in self._latest_offers:
-                continue
-            if now - req["sent_at"] >= TRADE_QUERY_TIMEOUT:
-                if req["retries"] == 0:
-                    req["retries"] = 1
-                    req["sent_at"] = now
-                    self.transport.send_to(
-                        self.ring[n_seat],
-                        M.RESOURCE_QUERY,
-                        {"resource": res, "qty": req["qty"]},
-                    )
-                else:
-                    self._advance_trade_fallback(now)
-                    return
-
-    def _advance_trade_fallback(self, now):
-        trade = self._pending_trade
-        if trade is None:
-            return
-        choice = trade["choice"]
-        fallbacks = trade["fallbacks"]
-        if fallbacks:
-            next_plan = fallbacks.pop(0)
-            next_choice = ActionChoice(
-                action=choice.action,
-                card_id=choice.card_id,
-                payment=next_plan,
-                stage_index=choice.stage_index,
-            )
-            if next_plan.resources_bought:
-                self._start_trade_for_choice(next_choice, fallbacks, now)
-            else:
-                self._pending_trade = None
-                self._commit_choice(next_choice)
-        else:
-            self._pending_trade = None
-            self._commit_choice(ActionChoice(action="DISCARD", card_id=choice.card_id))
-
-    # --- Draft turn & full 3-Age loop (Tasks 10-12) ---
-
-    def choose(self, card_or_choice, action=None, *, payment=None, stage_index=None, now=None):
-        """Commit a private (card, action) or ActionChoice for the current (age, turn)."""
+    def choose(self, card, action, *, payment=None, stage_index=None):
+        """Commit a private (card, action) choice for the current (age, turn)."""
         if self.closed or self.setup_phase != "ready":
             raise RuntimeError("session is not ready for drafting")
+        if self.stage != "draft":
+            raise RuntimeError(f"cannot commit during {self.stage}")
         if self.turn_resolved or self.outbound_pass_sent:
             raise RuntimeError("cannot commit before outbound and inbound hand pass complete")
-        if self.pending_choice is not None or self._pending_trade is not None:
+        if self.pending_choice is not None:
             raise RuntimeError(f"already committed for Age {self.age} Turn {self.turn}")
+        if card not in self.hand:
+            raise ValueError(f"card {card!r} is not in local hand")
+        if action not in ("BUILD", "WONDER_STAGE", "DISCARD"):
+            raise ValueError(f"invalid action: {action!r}")
 
-        if isinstance(card_or_choice, ActionChoice):
-            choice = card_or_choice
-        else:
-            if action is None:
-                raise ValueError("action is required when passing card_id")
-            plan = PaymentPlan() if payment is None else payment
-            choice = ActionChoice(
-                action=action,
-                card_id=card_or_choice,
-                payment=plan,
-                stage_index=stage_index,
-            )
-
-        if choice.card_id not in self.hand:
-            raise ValueError(f"card {choice.card_id!r} is not in local hand")
-        if choice.action not in ("BUILD", "WONDER_STAGE", "DISCARD"):
-            raise ValueError(f"invalid action: {choice.action!r}")
-
-        if choice.payment.resources_bought:
-            fallbacks = []
-            if self.snapshot is not None:
-                if choice.action == "BUILD":
-                    spec = card_info(self.snapshot.db, choice.card_id, self.age)
-                    all_plans = purchase_options(spec.get("cost", {}), self.snapshot, self.seat)
-                else:
-                    stages = self.snapshot.db.wonders[self.snapshot.players[self.seat].wonder_board][
-                        self.snapshot.players[self.seat].wonder_side
-                    ]["stages"]
-                    idx = self.snapshot.players[self.seat].wonder_stages_built
-                    all_plans = purchase_options(stages[idx].get("cost", {}), self.snapshot, self.seat)
-                fallbacks = [p for p in all_plans if p != choice.payment]
-            cur_now = self.clock() if now is None else now
-            self._start_trade_for_choice(choice, fallbacks, cur_now)
-            return None
-
-        return self._commit_choice(choice)
-
-    def _commit_choice(self, choice):
         nonce = secrets.token_bytes(32)
-        commit_hash = card_commitment(choice.card_id, choice.action, nonce)
+        commit_hash = card_commitment(card, action, nonce)
         self.pending_choice = {
-            "card_id": choice.card_id,
-            "action": choice.action,
+            "card_id": card,
+            "action": action,
             "nonce": nonce.hex(),
             "commitment": commit_hash,
-            "payment": choice.payment,
-            "stage_index": choice.stage_index,
+            "payment": PaymentPlan() if payment is None else payment,
+            "stage_index": stage_index,
         }
         body = {"age": self.age, "turn": self.turn, "commitment": commit_hash}
         self.turn_commits[self.peer_id] = body
         self.transport.broadcast(M.CARD_COMMIT, body)
-        self._drain_staged_draft()
+        self.now = self.clock()
         self._advance_draft()
+        self._advance_game(self.now)
         return body
 
-    def _next_step(self):
-        if self.setup_phase == M.RING_CONFIRM:
-            return None
-        if self.turn < 6:
-            return (self.age, self.turn + 1)
-        if self.age < 3:
-            return (self.age + 1, 1)
-        return None
-
-    def _on_draft_message(self, sender, kind, body, now=None):
-        now = self.clock() if now is None else now
+    def _on_draft_message(self, sender, kind, body):
         if sender == self.peer_id or sender not in self.live:
             return
-
-        if kind in (M.RESOURCE_QUERY, M.RESOURCE_OFFER, M.RESOURCE_BUY):
-            self._on_trade_message(sender, kind, body, now)
+        key = (body["age"], body["turn"])
+        if key != (self.age, self.turn):
+            if key == self._next_turn_key():
+                # A faster peer is one step ahead; hold the message for that step.
+                self.future.append((sender, kind, body))
+            else:
+                self._emit_error("OUT_OF_PHASE", sender,
+                                 f"{kind.name} for Age {key[0]} Turn {key[1]} during "
+                                 f"Age {self.age} Turn {self.turn}")
+            return
+        if self.stage != "draft":
+            self._emit_error("OUT_OF_PHASE", sender, f"{kind.name} after Age {self.age} ended")
             return
 
-        # Only accept or stage draft turn messages when ring exists or draft is active.
-        if self.setup_phase not in ("ready", M.RING_CONFIRM) or not self.ring:
-            self._setup_error("OUT_OF_PHASE", sender, f"Draft message {kind.name} in phase {self.setup_phase}")
-            return
-
-        cur = (1, 1) if self.setup_phase == M.RING_CONFIRM else (self.age, self.turn)
-        nxt = self._next_step()
-        target = (body["age"], body["turn"])
-
-        if target != cur and target != nxt:
-            self._setup_error(
-                "OUT_OF_PHASE",
-                sender,
-                f"{kind.name} for Age {target[0]} Turn {target[1]} outside active window {cur}",
-            )
-            return
-
-        if kind == M.HAND_PASS:
-            if target != cur:
-                self._setup_error("OUT_OF_PHASE", sender, "HAND_PASS for non-current turn")
+        if kind == M.CARD_COMMIT:
+            self.turn_commits.setdefault(sender, body)
+        elif kind == M.CARD_REVEAL:
+            if sender in self.turn_reveals or sender not in self.turn_commits:
                 return
+            if body["action"] == "BUILD":
+                expected = card_commitment(body["card_id"], "BUILD", body["nonce"])
+                if expected != self.turn_commits[sender]["commitment"]:
+                    self._setup_error("COMMITMENT_MISMATCH", sender, "BUILD reveal differs from commitment")
+                    return
+            self.turn_reveals[sender] = body
+        elif kind == M.ACTION_ANNOUNCE:
+            self.turn_announces.setdefault(sender, body)
+        elif kind == M.HAND_PASS:
             expected_from_seat = neighbor(
                 self.seat,
-                "right" if _pass_direction(body["age"]) == "left" else "left",
+                "right" if _pass_direction(self.age) == "left" else "left",
                 self.live_seats,
             )
-            if expected_from_seat is None or self.ring[expected_from_seat] != sender:
-                self._setup_error("OUT_OF_PHASE", sender, "HAND_PASS from unexpected neighbor")
-                return
-            if body["turn"] == 6 and body["cards"]:
-                self._setup_error("MALFORMED_MESSAGE", sender, "Turn 6 HAND_PASS must be empty")
-                return
+            if expected_from_seat is not None and self.ring[expected_from_seat] == sender:
+                if len(body["cards"]) != (7 - self.turn if self.turn < 6 else 0):
+                    self._emit_error("MALFORMED_MESSAGE", sender,
+                                     f"HAND_PASS carries {len(body['cards'])} cards on turn {self.turn}")
+                    return
+                self.inbound_pass = tuple(body["cards"])
+        self._advance_draft()
 
-        self.staged_draft.setdefault(target, []).append((sender, kind, body))
-        if self.setup_phase == "ready" and target == (self.age, self.turn):
-            self._drain_staged_draft()
-            self._advance_draft()
+    def _next_turn_key(self):
+        if self.turn < 6:
+            return (self.age, self.turn + 1)
+        return (self.age + 1, 1) if self.age < 3 else None
 
-    def _drain_staged_draft(self):
-        """Apply staged messages that match the current (age, turn) in protocol dependency order."""
-        if self.setup_phase != "ready":
-            return
-        key = (self.age, self.turn)
-        queue = self.staged_draft.get(key)
-        if not queue:
-            return
-
-        progressed = True
-        while progressed and queue:
-            progressed = False
-            deferred = []
-            for sender, kind, body in queue:
-                if sender not in self.live:
-                    progressed = True
-                    continue
-                if kind == M.CARD_COMMIT:
-                    if sender not in self.turn_commits:
-                        self.turn_commits[sender] = body
-                    progressed = True
-                elif kind == M.CARD_REVEAL:
-                    if sender not in self.turn_commits:
-                        deferred.append((sender, kind, body))
-                        continue
-                    progressed = True
-                    if sender in self.turn_reveals:
-                        continue
-                    if body["action"] == "BUILD":
-                        expected = card_commitment(body["card_id"], "BUILD", body["nonce"])
-                        if expected != self.turn_commits[sender]["commitment"]:
-                            self._setup_error("COMMITMENT_MISMATCH", sender, "BUILD reveal differs from commitment")
-                            continue
-                    self.turn_reveals[sender] = body
-                elif kind == M.ACTION_ANNOUNCE:
-                    if sender not in self.turn_reveals:
-                        deferred.append((sender, kind, body))
-                        continue
-                    progressed = True
-                    if sender in self.turn_announces:
-                        continue
-                    reveal = self.turn_reveals[sender]
-                    if body["action"] != reveal["action"] or (
-                        body["action"] == "BUILD" and body.get("card_id") != reveal.get("card_id")
-                    ):
-                        self._setup_error("COMMITMENT_MISMATCH", sender, "ACTION_ANNOUNCE differs from CARD_REVEAL")
-                        continue
-                    self.turn_announces[sender] = body
-                elif kind == M.HAND_PASS:
-                    # Staging inbound_pass never triggers an early commit or early turn advance.
-                    self.inbound_pass = tuple(body["cards"])
-                    progressed = True
-            queue[:] = deferred
-
-        if not queue:
-            self.staged_draft.pop(key, None)
+    def _replay_future(self):
+        staged, self.future = self.future, []
+        for sender, kind, body in staged:
+            self._on_draft_message(sender, kind, body)
 
     def _advance_draft(self):
-        while not self.closed and self.setup_phase == "ready":
-            self._drain_staged_draft()
+        if self.closed or self.setup_phase != "ready" or self.stage != "draft":
+            return
 
-            # 1. Commit barrier -> reveal (requires local pending_choice; early HAND_PASS cannot trigger this)
-            if (self.pending_choice is not None
-                    and self.peer_id not in self.turn_reveals
-                    and self.live <= self.turn_commits.keys()):
-                action = self.pending_choice["action"]
-                reveal_body = {
-                    "age": self.age,
-                    "turn": self.turn,
-                    "action": action,
-                    "nonce": self.pending_choice["nonce"],
-                }
-                if action == "BUILD":
-                    reveal_body["card_id"] = self.pending_choice["card_id"]
-                self.turn_reveals[self.peer_id] = reveal_body
-                self.transport.broadcast(M.CARD_REVEAL, reveal_body)
+        # 1. Commit barrier -> reveal
+        if (self.pending_choice is not None
+                and self.peer_id not in self.turn_reveals
+                and self.live <= self.turn_commits.keys()):
+            action = self.pending_choice["action"]
+            reveal_body = {
+                "age": self.age,
+                "turn": self.turn,
+                "action": action,
+                "nonce": self.pending_choice["nonce"],
+            }
+            if action == "BUILD":
+                reveal_body["card_id"] = self.pending_choice["card_id"]
+            self.turn_reveals[self.peer_id] = reveal_body
+            self.transport.broadcast(M.CARD_REVEAL, reveal_body)
 
-            # 2. Reveal barrier -> announce
-            if (self.pending_choice is not None
-                    and self.peer_id not in self.turn_announces
-                    and self.live <= self.turn_reveals.keys()):
-                action = self.pending_choice["action"]
-                ann_body = {"age": self.age, "turn": self.turn, "action": action}
-                if action == "BUILD":
-                    ann_body["card_id"] = self.pending_choice["card_id"]
-                    ann_body["cost_paid"] = self.pending_choice["payment"].to_cost_paid()
-                elif action == "WONDER_STAGE":
-                    ann_body["stage_index"] = self.pending_choice["stage_index"]
-                self.turn_announces[self.peer_id] = ann_body
-                self.transport.broadcast(M.ACTION_ANNOUNCE, ann_body)
+        # 2. Reveal barrier -> announce
+        if (self.pending_choice is not None
+                and self.peer_id not in self.turn_announces
+                and self.live <= self.turn_reveals.keys()):
+            action = self.pending_choice["action"]
+            ann_body = {"age": self.age, "turn": self.turn, "action": action}
+            if action == "BUILD":
+                ann_body["card_id"] = self.pending_choice["card_id"]
+                ann_body["cost_paid"] = self.pending_choice["payment"].to_cost_paid()
+            elif action == "WONDER_STAGE":
+                ann_body["stage_index"] = self.pending_choice["stage_index"]
+            self.turn_announces[self.peer_id] = ann_body
+            self.transport.broadcast(M.ACTION_ANNOUNCE, ann_body)
 
-            # 3. Announce barrier -> apply public actions in stable seat order & pass hand
-            if not self.turn_resolved and self.live <= self.turn_announces.keys():
-                self.turn_resolved = True
-                turn_start = self.snapshot.clone() if self.snapshot is not None else None
-                for seat in sorted(self.live_seats):
-                    pid = self.ring[seat]
-                    ann = self.turn_announces[pid]
-                    action = ann["action"]
-                    card_id = ann.get("card_id") if action == "BUILD" else None
-                    payment = None
-                    if action == "BUILD" and "cost_paid" in ann:
-                        if turn_start is not None:
-                            payment = payment_from_wire(turn_start, seat, ann["cost_paid"])
-                        else:
-                            payment = PaymentPlan(bank_coins=ann["cost_paid"]["coins"])
-                    elif action == "WONDER_STAGE" and seat == self.seat and self.pending_choice is not None:
-                        payment = self.pending_choice["payment"]
-                    if self.snapshot is not None:
-                        apply_action(
-                            self.snapshot,
-                            seat,
-                            action,
-                            reference=turn_start,
-                            card_id=card_id,
-                            payment=payment,
-                            stage_index=ann.get("stage_index"),
+        # 3. Announce barrier -> apply public actions in stable seat order & pass hand
+        if not self.turn_resolved and self.live <= self.turn_announces.keys():
+            self.turn_resolved = True
+            turn_start = self.snapshot.clone() if self.snapshot is not None else None
+            for seat in sorted(self.live_seats):
+                pid = self.ring[seat]
+                ann = self.turn_announces[pid]
+                action = ann["action"]
+                card_id = ann.get("card_id") if action == "BUILD" else None
+                payment = None
+                if action == "BUILD" and "cost_paid" in ann:
+                    bought = tuple(
+                        ResourcePurchase(
+                            from_seat=row["from_seat"],
+                            resource=row["resource"],
+                            qty=row["qty"],
+                            unit_price=2,
                         )
-                    entry = {"age": self.age, "turn": self.turn, "seat": seat, "action": action}
-                    if action == "BUILD":
-                        entry["card_id"] = card_id
-                        entry["cost_paid"] = ann["cost_paid"]
-                    elif action == "WONDER_STAGE":
-                        entry["stage_index"] = ann["stage_index"]
-                    self.public_log.append(entry)
-
-                remaining = list(self.hand)
-                remaining.remove(self.pending_choice["card_id"])
-                self.hand = ()
-                if self.turn == 6:
-                    # On ordinary turn 6, silently set aside the unused final card (0 coins).
-                    if remaining:
-                        self.set_aside_cards.append((self.age, remaining[0]))
-                    cards_to_pass = []
-                else:
-                    cards_to_pass = remaining
-                target_seat = neighbor(self.seat, _pass_direction(self.age), self.live_seats)
-                if target_seat is not None:
-                    self.outbound_pass_sent = True
-                    self.transport.send_to(
-                        self.ring[target_seat],
-                        M.HAND_PASS,
-                        {"age": self.age, "turn": self.turn, "cards": cards_to_pass},
+                        for row in ann["cost_paid"]["resources_bought"]
                     )
+                    payment = PaymentPlan(bank_coins=ann["cost_paid"]["coins"], resources_bought=bought)
+                if self.snapshot is not None:
+                    apply_action(
+                        self.snapshot,
+                        seat,
+                        action,
+                        reference=turn_start,
+                        card_id=card_id,
+                        payment=payment,
+                        stage_index=ann.get("stage_index"),
+                    )
+                entry = {"age": self.age, "turn": self.turn, "seat": seat, "action": action}
+                if action == "BUILD":
+                    entry["card_id"] = card_id
+                    entry["cost_paid"] = ann["cost_paid"]
+                elif action == "WONDER_STAGE":
+                    entry["stage_index"] = ann["stage_index"]
+                self.public_log.append(entry)
 
-            # 4. Complete turn only after both outbound and inbound hand passes finish
-            if not (self.turn_resolved and self.outbound_pass_sent and self.inbound_pass is not None):
-                return
+            remaining = list(self.hand)
+            remaining.remove(self.pending_choice["card_id"])
+            self.hand = ()
+            cards_to_pass = [] if self.turn == 6 else remaining
+            target_seat = neighbor(self.seat, _pass_direction(self.age), self.live_seats)
+            if target_seat is not None:
+                self.outbound_pass_sent = True
+                if not self.transport.send_to(
+                    self.ring[target_seat],
+                    M.HAND_PASS,
+                    {"age": self.age, "turn": self.turn, "cards": cards_to_pass},
+                ):
+                    self._hand_pass_failed(self.ring[target_seat])
 
-            completed_age = self.age
-            completed_turn = self.turn
-            inbound_cards = self.inbound_pass
-
-            self.staged_draft.pop((completed_age, completed_turn), None)
+        # 4. Complete turn only after both outbound and inbound hand passes finish
+        if self.turn_resolved and self.outbound_pass_sent and self.inbound_pass is not None:
+            self.hand = self.inbound_pass
             self.pending_choice = None
             self.turn_commits.clear()
             self.turn_reveals.clear()
@@ -674,42 +445,18 @@ class Session:
             self.turn_resolved = False
             self.outbound_pass_sent = False
             self.inbound_pass = None
-            self._latest_offers.clear()
-            self._private_trades.clear()
-            self._pending_trade = None
-
-            if completed_turn < 6:
-                self.hand = inbound_cards
-                self.turn = completed_turn + 1
+            self.missed_windows.clear()  # every live peer completed this turn
+            self.turn_started = self.now
+            if self.turn == 6:
+                self._begin_age_end()
+            else:
+                self.turn += 1
                 if self.snapshot is not None:
                     self.snapshot.turn = self.turn
-                self._refresh_choices()
-            elif completed_age < 3:
-                self.age = completed_age + 1
-                self.turn = 1
-                if self.snapshot is not None:
-                    self.snapshot.age = self.age
-                    self.snapshot.turn = 1
-                if self.catalog is not None and hasattr(self, "seed"):
-                    deck = self._build_age_deck(self.age)
-                    self.hand = deal_age(deck, self.seed, self.age)[self.seat]
-                else:
-                    self.hand = ()
-                self._refresh_choices()
-                label = "II" if self.age == 2 else "III"
-                self.output(f"Age {label} hand: " + ", ".join(self.hand))
-            else:
-                self.hand = ()
-                self._current_choices = []
-                self.setup_phase = "complete"
-                self.output("Age III complete.")
-                return
-
-            # Loop again if messages for the newly entered (age, turn) were already staged.
-            if (self.age, self.turn) not in self.staged_draft:
-                return
+                self._replay_future()
 
     def on_message(self, packet, source, now):
+        self.now = now
         if not self.established and now >= self.deadline:
             self.tick(now)
         if now >= self.setup_deadline:
@@ -725,39 +472,38 @@ class Session:
                 self.hello_ack.add(sender)
             elif kind == M.DISCONNECT:
                 self._remove(sender)
-                if len(self.live) < MIN_PLAYERS:
-                    self.close("QUORUM_LOST", "Session aborted: fewer than three live peers.")
-                    return
-                if self.setup_phase == M.RING_CONFIRM:
-                    self.close("PROTOCOL_VIOLATION", "Opening deal aborted: peer left during ring confirmation.")
+                if self.stage != "done":
+                    self._after_removal(now)
+                if self.closed:
                     return
             elif kind in self.seed_messages and self.catalog is not None:
-                if self.setup_phase in ("ready", "complete"):
-                    self._setup_error("OUT_OF_PHASE", sender, f"Unexpected {kind.name} after setup")
-                    continue
                 self.seed_messages[kind].setdefault(sender, body)
-            elif kind in (
-                M.CARD_COMMIT,
-                M.CARD_REVEAL,
-                M.ACTION_ANNOUNCE,
-                M.HAND_PASS,
-                M.RESOURCE_QUERY,
-                M.RESOURCE_OFFER,
-                M.RESOURCE_BUY,
-            ):
-                self._on_draft_message(sender, kind, body, now)
+            elif kind in (M.CARD_COMMIT, M.CARD_REVEAL, M.ACTION_ANNOUNCE, M.HAND_PASS):
+                self._on_draft_message(sender, kind, body)
+            elif kind == M.AGE_END:
+                self._on_age_end(sender, body)
+            elif kind == M.SCORE_REPORT:
+                self._on_score_report(sender, body)
+            elif kind == M.GAME_END:
+                self._on_game_end(sender, body)
+            elif kind == M.ERROR:
+                self._on_error(sender, body, now)
+            elif kind == M.PONG:
+                self._on_pong(sender, body)
             elif kind in (M.DIRECT_MESSAGE, M.GROUP_MESSAGE) and sender in self.hello:
                 label = "DM" if kind == M.DIRECT_MESSAGE else "Group"
                 self.output(f"{label} from {sender} ({self.manifest[sender].name!r}): {body['text']!r}")
         if not self.established and self._connected() == self.live:
             self._establish(now)
         self._advance_setup(now)
+        self._advance_game(now)
 
     def tick(self, now):
         if self.closed:
             return
+        self.now = now
         for peer_id in self.transport.tick(now):
-            self.output(f"Reliable channel to peer {peer_id} failed.")
+            self._on_channel_failed(peer_id, now)
         if not self.established and now >= self.deadline:
             for peer_id in sorted(self.live - self._connected()):
                 self._remove(peer_id)
@@ -766,7 +512,10 @@ class Session:
             else:
                 self._establish(now)
         self._advance_setup(now)
-        self._tick_trade(now)
+        self._advance_game(now)
+        self._check_turn_timeout(now)
+        self._tick_probes(now)
+        self.incidents.prune(now)
 
     def close(self, reason="USER_QUIT", status="Session closed."):
         if not self.closed:
@@ -783,25 +532,6 @@ class Session:
             self.output("Peers " + self._describe(self.live))
         elif parts == ["quit"]:
             self.close()
-        elif parts == ["choices"]:
-            if self.setup_phase != "ready":
-                self.output("Draft is not active.")
-            else:
-                self.output(self.format_choices())
-        elif verb == "play" and len(parts) == 2 and parts[1].isdigit():
-            if self.setup_phase != "ready":
-                self.output("Draft is not active.")
-                return
-            self._refresh_choices()
-            idx = int(parts[1]) - 1
-            if not (0 <= idx < len(self._current_choices)):
-                self.output(f"Choice must be between 1 and {len(self._current_choices)}.")
-                return
-            try:
-                self.choose(self._current_choices[idx])
-                self.output(f"Committed choice {idx + 1}.")
-            except (RuntimeError, ValueError) as exc:
-                self.output(str(exc))
         elif verb in ("dm", "say"):
             if not self.established or self.closed:
                 self.output("Chat requires an established session.")
@@ -830,3 +560,445 @@ class Session:
                     self.output(f"Reliable channel to peer {peer_id} failed.")
             except ValueError:
                 self.output("Chat text is not valid UTF-8.")
+
+    TRADE_QUERY_TIMEOUT = 1.0
+
+
+    def _live_neighbors(self) -> set[int]:
+        left = neighbor_seat(self.seat, "left", self.snapshot.live_seats)
+        right = neighbor_seat(self.seat, "right", self.snapshot.live_seats)
+        return {s for s in (left, right) if s is not None}
+
+
+    def _on_trade_message(self, peer_id: int, kind: M, payload: dict, now: float) -> None:
+        sender_seat = self._seat_of(peer_id)
+        if sender_seat not in self._live_neighbors():
+            return  # Ignore non-neighbor trade messages.
+
+        if kind == M.RESOURCE_QUERY:
+            res = payload["resource"]
+            qty_avail = available_resource_qty(self._turn_snapshot, self.seat, res)
+            direction = "left" if neighbor_seat(sender_seat, "left", self.snapshot.live_seats) == self.seat else "right"
+            price = self._turn_snapshot.players[sender_seat].trade_price(direction, res)
+            self._send_to_peer(
+                peer_id,
+                M.RESOURCE_OFFER,
+                {"resource": res, "qty_available": qty_avail, "price_per_unit": price},
+            )
+            return
+
+        if kind == M.RESOURCE_OFFER:
+            res = payload["resource"]
+            self._latest_offers[(sender_seat, res)] = (payload["qty_available"], payload["price_per_unit"])
+            self._check_pending_trade(now)
+            return
+
+        if kind == M.RESOURCE_BUY:
+            key = (sender_seat, self.seat, payload["resource"], payload["qty"])
+            if key not in self._private_trades:
+                self._private_trades[key] = payload["coins"]
+            return
+
+
+    def _start_trade_for_choice(self, choice: ActionChoice, fallback_plans: list[PaymentPlan], now: float) -> None:
+        """Begin RESOURCE_QUERY -> RESOURCE_OFFER -> RESOURCE_BUY for `choice`."""
+        self._pending_trade = {
+            "choice": choice,
+            "fallbacks": list(fallback_plans),
+            "queries": {},  # (neighbor_seat, resource) -> {"qty": int, "price": int, "sent_at": float, "retries": int}
+        }
+        for item in choice.payment.resources_bought:
+            key = (item.from_seat, item.resource)
+            self._pending_trade["queries"][key] = {
+                "qty": item.qty,
+                "price": item.unit_price,
+                "sent_at": now,
+                "retries": 0,
+            }
+            self._send_to_seat(
+                item.from_seat,
+                M.RESOURCE_QUERY,
+                {"resource": item.resource, "qty": item.qty},
+            )
+
+
+    def _check_pending_trade(self, now: float) -> None:
+        trade = self._pending_trade
+        if trade is None:
+            return
+
+        all_ready = True
+        for (n_seat, res), req in trade["queries"].items():
+            offer = self._latest_offers.get((n_seat, res))
+            if offer is None:
+                all_ready = False
+                continue
+            qty_avail, price = offer
+            if qty_avail < req["qty"] or price > req["price"]:
+                self._advance_trade_fallback(now)
+                return
+
+        if all_ready:
+            choice: ActionChoice = trade["choice"]
+            for item in choice.payment.resources_bought:
+                key = (self.seat, item.from_seat, item.resource, item.qty)
+                self._private_trades[key] = item.coins
+                self._send_to_seat(
+                    item.from_seat,
+                    M.RESOURCE_BUY,
+                    {"resource": item.resource, "qty": item.qty, "coins": item.coins},
+                )
+            self._pending_trade = None
+            self._commit_choice(choice)
+
+
+    def _tick_trade(self, now: float) -> None:
+        trade = self._pending_trade
+        if trade is None:
+            return
+        for (n_seat, res), req in trade["queries"].items():
+            if (n_seat, res) in self._latest_offers:
+                continue
+            if now - req["sent_at"] >= TRADE_QUERY_TIMEOUT:
+                if req["retries"] == 0:
+                    req["retries"] = 1
+                    req["sent_at"] = now
+                    self._send_to_seat(
+                        n_seat,
+                        M.RESOURCE_QUERY,
+                        {"resource": res, "qty": req["qty"]},
+                    )
+                else:
+                    # Private observation only: report it so other peers can corroborate.
+                    self._report_timeout(self.ring[n_seat], f"no RESOURCE_OFFER for {res}", now)
+                    self._advance_trade_fallback(now)
+                    return
+
+
+    def _advance_trade_fallback(self, now: float) -> None:
+        trade = self._pending_trade
+        if trade is None:
+            return
+        choice: ActionChoice = trade["choice"]
+        fallbacks: list[PaymentPlan] = trade["fallbacks"]
+        if fallbacks:
+            next_plan = fallbacks.pop(0)
+            next_choice = ActionChoice(
+                action=choice.action,
+                card_id=choice.card_id,
+                payment=next_plan,
+                stage_index=choice.stage_index,
+            )
+            if next_plan.resources_bought:
+                self._start_trade_for_choice(next_choice, fallbacks, now)
+            else:
+                self._pending_trade = None
+                self._commit_choice(next_choice)
+        else:
+            # No eligible supplier supplied in time -> fall back to DISCARD.
+            self._pending_trade = None
+            self._commit_choice(ActionChoice(action="DISCARD", card_id=choice.card_id))
+
+
+    # --- Age end, scoring and agreement (task 13) ---
+
+    def _begin_age_end(self):
+        self.stage = "age_end"
+        self.stage_deadline = self.now + AGE_END_TIMEOUT
+        body = {"age": self.age, "shields": age_shields(self.snapshot, self.seat)}
+        self.age_end[self.peer_id] = body
+        self.transport.broadcast(M.AGE_END, body)
+
+    def _on_age_end(self, sender, body):
+        if sender not in self.live:
+            return
+        racing = self.stage == "draft" and self.turn == 6  # peer finished turn 6 first
+        if body["age"] != self.age or not (self.stage == "age_end" or racing):
+            self._emit_error("OUT_OF_PHASE", sender, f"AGE_END for Age {body['age']} during "
+                             f"Age {self.age} ({self.stage})")
+            return
+        self.age_end.setdefault(sender, body)
+
+    def _on_score_report(self, sender, body):
+        if sender not in self.live:
+            return
+        if not (self.age == 3 and self.stage in ("age_end", "scoring", "ending")):
+            self._emit_error("OUT_OF_PHASE", sender, "SCORE_REPORT before Age III ended")
+            return
+        self.score_reports.setdefault(sender, body)
+
+    def _on_game_end(self, sender, body):
+        if sender not in self.live:
+            return
+        if self.stage not in ("scoring", "ending", "done"):
+            self._emit_error("OUT_OF_PHASE", sender, "GAME_END before scores were reported")
+            return
+        if any(row["seat"] >= len(self.ring) for row in body["final_scores"]):
+            self._emit_error("MALFORMED_MESSAGE", sender, "GAME_END names a seat outside the ring")
+            return
+        self.game_ends.setdefault(sender, body)
+
+    def _advance_game(self, now):
+        if self.closed or self.snapshot is None or self.setup_phase != "ready":
+            return
+        if self.stage == "age_end":
+            self._advance_age_end(now)
+        if self.stage == "scoring" and not self.closed:
+            self._advance_scoring(now)
+        if self.stage == "ending" and not self.closed:
+            self._advance_ending(now)
+
+    def _drop_missing(self, missing, what):
+        """Single missed barrier (seed, AGE_END, score): public TIMEOUT, then removal."""
+        for peer_id in sorted(missing):
+            self._emit_error("TIMEOUT", peer_id, f"Missing {what}")
+            self._remove(peer_id)
+        if len(self.live) < MIN_PLAYERS:
+            self.close("QUORUM_LOST", "Session aborted: fewer than three live peers.")
+            return False
+        return True
+
+    def _advance_age_end(self, now):
+        missing = self.live - self.age_end.keys()
+        if missing:
+            if now < self.stage_deadline:
+                return
+            if not self._drop_missing(missing, f"AGE_END for Age {self.age}"):
+                return
+        for peer_id in sorted(self.live):
+            expected = age_shields(self.snapshot, self.ring.index(peer_id))
+            if self.age_end[peer_id]["shields"] != expected:
+                self._emit_error("AGE_MISMATCH", peer_id,
+                                 f"announced {self.age_end[peer_id]['shields']} shields, "
+                                 f"public state gives {expected}")
+                self.close("PROTOCOL_VIOLATION", "Age end aborted: shield totals disagree.")
+                return
+        if self.age not in self.military_resolved:
+            self.military_resolved.add(self.age)
+            for seat, row in resolve_military(self.snapshot, self.age).items():
+                self.output(f"Age {self.age} military: seat {seat} {row['wins']}W {row['losses']}L "
+                            f"({row['points']:+d})")
+        self.age_end.clear()
+        if self.age < 3:
+            self._start_age(self.age + 1)
+        else:
+            self._start_scoring()
+
+    def _start_age(self, age):
+        self.age, self.turn = age, 1
+        self.snapshot.age, self.snapshot.turn = age, 1
+        deck = build_deck(age, len(self.ring), self.guilds if age == 3 else (),
+                          counts=self.catalog.counts)
+        self.hand = deal_age(deck, self.seed, age)[self.seat]
+        self.stage, self.stage_deadline, self.turn_started = "draft", None, self.now
+        self.output(f"Age {'I' * age if age < 4 else age} hand: " + ", ".join(self.hand))
+        self._replay_future()
+
+    def _start_scoring(self):
+        self.stage = "scoring"
+        self.stage_deadline = self.now + SCORE_TIMEOUT
+        # Freeze the neighbor topology so a later removal cannot change anyone's Guild counts.
+        self.scoring_snapshot = self.snapshot.clone()
+        self.score_expected = {self.ring[seat]: score_player(self.scoring_snapshot, seat)
+                               for seat in self.scoring_snapshot.live_seats}
+        own = dict(self.score_expected[self.peer_id])
+        self.score_reports[self.peer_id] = own
+        self.transport.broadcast(M.SCORE_REPORT, own)
+
+    def _advance_scoring(self, now):
+        missing = self.live - self.score_reports.keys()
+        if missing:
+            if now < self.stage_deadline:
+                return
+            if not self._drop_missing(missing, "SCORE_REPORT"):
+                return
+        for peer_id in sorted(self.live):
+            wrong = diff_categories(self.score_expected[peer_id], self.score_reports[peer_id])
+            if wrong:  # a matching total is not enough: every category must agree
+                self._emit_error("SCORE_MISMATCH", peer_id, "categories differ: " + ", ".join(wrong))
+                self.close("PROTOCOL_VIOLATION", "Scoring aborted: reports disagree.")
+                return
+        live_seats = [self.ring.index(p) for p in self.live]
+        self.result = final_result(self.scoring_snapshot, live_seats)
+        if not self.game_end_sent:  # GAME_END goes out exactly once
+            self.game_end_sent = True
+            body = {"winner_seat": self.result["winner_seat"],
+                    "final_scores": self.result["final_scores"]}
+            self.game_ends[self.peer_id] = body
+            self.transport.broadcast(M.GAME_END, body)
+        self.stage, self.stage_deadline = "ending", now + SCORE_TIMEOUT
+
+    def _advance_ending(self, now):
+        missing = self.live - self.game_ends.keys()
+        if missing and now < self.stage_deadline:
+            return
+        mine = {r["seat"]: (r["total"], r["coins"]) for r in self.result["final_scores"]}
+        for peer_id in sorted(self.live & self.game_ends.keys()):
+            theirs = {r["seat"]: (r["total"], r["coins"]) for r in self.game_ends[peer_id]["final_scores"]}
+            if theirs != mine or self.game_ends[peer_id]["winner_seat"] != self.result["winner_seat"]:
+                self._emit_error("SCORE_MISMATCH", peer_id, "GAME_END differs from local result")
+                self.close("PROTOCOL_VIOLATION", "Game end aborted: results disagree.")
+                return
+        for peer_id in sorted(missing):
+            self.output(f"No GAME_END from peer {peer_id}; finishing with the agreed scores.")
+        self.stage = "done"
+        self._print_results()
+
+    def _print_results(self):
+        self.output("Final scores:")
+        for row in self.result["final_scores"]:
+            seat = row["seat"]
+            cats = self.result["categories"][seat]
+            name = self.manifest[self.ring[seat]].name
+            self.output(f"  Seat {seat} {name!r}: "
+                        + ", ".join(f"{k} {cats[k]}" for k in cats if k != "total")
+                        + f" = {row['total']} VP, {row['coins']} coins")
+        winner = self.result["winner_seat"]
+        self.output(f"Winner: seat {winner} ({self.manifest[self.ring[winner]].name!r})")
+
+    # --- Failure detection and consensus removal (task 14) ---
+
+    def _pass_target_peer(self):
+        if self.seat is None:
+            return None
+        seat = neighbor(self.seat, _pass_direction(self.age), self.live_seats)
+        return None if seat is None else self.ring[seat]
+
+    def _inbound_source_peer(self):
+        if self.seat is None:
+            return None
+        side = "right" if _pass_direction(self.age) == "left" else "left"
+        seat = neighbor(self.seat, side, self.live_seats)
+        return None if seat is None else self.ring[seat]
+
+    def _hand_pass_failed(self, peer_id):
+        self.output(f"*** HAND-PASS CHANNEL TO PEER {peer_id} FAILED PERMANENTLY (RFC 12.4); "
+                    "it will not be reopened. ***")
+        self._report_timeout(peer_id, "hand-pass channel failed", self.now)
+
+    def _on_channel_failed(self, peer_id, now):
+        """A local sending direction ran out of retries: an observation, not a removal."""
+        self.failed_channels.add(peer_id)
+        self.output(f"Reliable channel to peer {peer_id} failed.")
+        if self.stage == "done" or peer_id not in self.live or not self.ring:
+            return
+        if self.stage == "draft" and self._pass_target_peer() == peer_id:
+            self.output(f"*** HAND-PASS CHANNEL TO PEER {peer_id} FAILED PERMANENTLY (RFC 12.4); "
+                        "it will not be reopened. ***")
+        self._report_timeout(peer_id, "reliable channel exhausted retries", now)
+
+    def _barrier_incident_id(self, offender, window):
+        """Every peer derives the same ID for the same missed barrier so reports correlate."""
+        seat = self.ring.index(offender)
+        return sha256(bytes([seat, self.age, self.turn, window]) + b"7WD-1/barrier").digest()[:8].hex()
+
+    def _report_timeout(self, offender, detail, now, incident_id=None):
+        """Broadcast one independent TIMEOUT report about `offender` (idempotent per incident)."""
+        if not self.ring or offender not in self.live or offender == self.peer_id:
+            return None
+        if incident_id is None:
+            cached = self.own_incident.get(offender)
+            if cached and now - cached[1] < self.incidents.ttl / 2:
+                incident_id = cached[0]
+            else:
+                incident_id = secrets.token_hex(8)  # 64-bit incident ID
+                self.own_incident[offender] = (incident_id, now)
+        if self.peer_id in self.incidents.reporters(offender, incident_id):
+            return incident_id
+        if not self.incidents.add(offender, incident_id, self.peer_id, now):
+            return None
+        self._emit_error("TIMEOUT", offender, detail, incident_id)
+        self._check_incident(offender, incident_id, now)
+        return incident_id
+
+    def _investigate(self, offender, incident_id, now):
+        """Probe independently with PING (at most twice) before corroborating anyone's report."""
+        key = (offender, incident_id)
+        if (offender not in self.live or offender == self.peer_id or key in self.probes
+                or key in self.alive_incidents
+                or self.peer_id in self.incidents.reporters(offender, incident_id)):
+            return
+        self.probes[key] = {"pings": [], "attempts": 0, "deadline": now}
+        self._send_probe(key, now)
+
+    def _send_probe(self, key, now):
+        probe = self.probes[key]
+        probe["attempts"] += 1
+        probe["deadline"] = now + PROBE_TIMEOUT
+        self.transport.ping(key[0])
+        probe["pings"].append(self.transport._last_ping)
+
+    def _tick_probes(self, now):
+        for key, probe in list(self.probes.items()):
+            if key not in self.probes or now < probe["deadline"]:
+                continue
+            if probe["attempts"] < 2:
+                self._send_probe(key, now)
+            else:
+                del self.probes[key]
+                self._report_timeout(key[0], "no PONG after two probes", now, incident_id=key[1])
+
+    def _on_pong(self, sender, body):
+        for key, probe in list(self.probes.items()):
+            if key[0] == sender and body["echo_sent_at_ms"] in probe["pings"]:
+                del self.probes[key]
+                self.alive_incidents.add(key)  # reachable from here: never corroborate this report
+                self.output(f"Peer {sender} answered PING; not corroborating incident {key[1]}.")
+
+    def _on_error(self, sender, body, now):
+        seat, code = body["offending_peer"], body["code"]
+        if self.ring and seat >= len(self.ring):
+            self._emit_error("MALFORMED_MESSAGE", sender, f"ERROR names seat {seat} outside the ring")
+            return
+        self.output(f"ERROR {code} from peer {sender} about seat {seat}: {body['detail']}")
+        if code != "TIMEOUT" or "incident_id" not in body or not self.ring:
+            return
+        offender = self.ring[seat]
+        if offender == sender:
+            return
+        if offender == self.peer_id:
+            self.output(f"Peer {sender} reports that this peer timed out.")
+            return
+        if offender not in self.live:
+            return
+        if not self.incidents.add(offender, body["incident_id"], sender, now):
+            return  # stale or self-reported
+        self._investigate(offender, body["incident_id"], now)
+        self._check_incident(offender, body["incident_id"], now)
+
+    def _check_incident(self, offender, incident_id, now):
+        if offender in self.live and self.incidents.confirmed(offender, incident_id, self.live):
+            self.output(f"Peer {offender} confirmed unreachable by every other live peer "
+                        f"(incident {incident_id}).")
+            self._remove(offender)
+            self._after_removal(now)
+
+    def _turn_missing(self):
+        """Peers whose message this peer is blocked on in the current turn barrier."""
+        if not self.turn_resolved:
+            if self.pending_choice is None:
+                return set()  # we have not committed yet; nobody else is late
+            for received in (self.turn_commits, self.turn_reveals, self.turn_announces):
+                if not self.live <= received.keys():
+                    return self.live - received.keys()
+            return set()
+        source = self._inbound_source_peer()
+        return {source} if self.inbound_pass is None and source in self.live else set()
+
+    def _check_turn_timeout(self, now):
+        """Two consecutive missed barrier windows make a peer a removal candidate."""
+        if self.stage != "draft" or self.setup_phase != "ready" or self.snapshot is None:
+            return
+        if self.turn_started is None:
+            self.turn_started = now
+            return
+        if now < self.turn_started + TURN_TIMEOUT:
+            return
+        self.turn_started = now
+        for peer_id in sorted(self._turn_missing()):
+            windows = self.missed_windows[peer_id] = self.missed_windows.get(peer_id, 0) + 1
+            if windows == 1:
+                self._emit_error("TIMEOUT", peer_id, f"Missed Age {self.age} Turn {self.turn} barrier")
+            else:
+                # Window number is fixed at 2 so every peer derives the same incident ID.
+                self._investigate(peer_id, self._barrier_incident_id(peer_id, 2), now)
