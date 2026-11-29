@@ -166,7 +166,7 @@ class BarrierTimeoutTests(unittest.TestCase):
         for peer in (1, 2, 3):
             session = mesh.sessions[peer]
             session.choose(session.hand[0], "DISCARD")
-        mesh.advance(TURN_TIMEOUT + 2)
+        mesh.advance(2 * TURN_TIMEOUT + 2 * PROBE_TIMEOUT + 1)
         for peer in (1, 2, 3):
             session = mesh.sessions[peer]
             self.assertEqual(session.live, {1, 2, 3})

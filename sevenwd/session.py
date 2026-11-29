@@ -1,4 +1,4 @@
-"""Manifest-based HELLO discovery, chat, seeding, 3-Age draft, commerce, scoring, and fault recovery."""
+﻿"""Manifest-based HELLO discovery, chat, seeding, 3-Age draft, commerce, scoring, and fault recovery."""
 
 import inspect
 import secrets
@@ -19,6 +19,7 @@ from .rules import (
     neighbor_seat,
     payment_from_wire,
     purchase_options,
+    resolve_turn_payment,
 )
 from .scoring import (
     age_shields,
@@ -41,12 +42,11 @@ from .transport import Transport
 
 COMMANDS = "Commands: peers, dm <peer-id> <text>, say <text>, choices, play <n>, verbose on|off, quit"
 SEED_TIMEOUT = 10
-TRADE_QUERY_TIMEOUT = 1.0
-# Provisional: confirm against RFC §10.
+TRADE_QUERY_TIMEOUT = 5.0
 AGE_END_TIMEOUT = 10
 SCORE_TIMEOUT = 10
-TURN_TIMEOUT = 60      # one barrier window; two consecutive missed windows = departure candidate
-PROBE_TIMEOUT = 1.0    # per PING; at most two PINGs per incident
+TURN_TIMEOUT = 8       # RFC Â§10: 8 s barrier window; two consecutive misses -> DISCONNECTED
+PROBE_TIMEOUT = 0.25   # per PING; at most two PINGs per incident
 
 
 def neighbor(seat, direction, live_seats):
@@ -396,6 +396,23 @@ class Session:
                 {"resource": item.resource, "qty": item.qty},
             )
 
+    def _fallback_plans_for(self, choice):
+        """Compute alternative turn-start PaymentPlans if a neighbor fails to supply resources."""
+        if self.snapshot is None or self.seat is None:
+            return []
+        if choice.action == "BUILD":
+            spec = card_info(self.snapshot.db, choice.card_id, self.age)
+            all_plans = purchase_options(spec.get("cost", {}), self.snapshot, self.seat)
+        elif choice.action == "WONDER_STAGE":
+            stages = self.snapshot.db.wonders[self.snapshot.players[self.seat].wonder_board][
+                self.snapshot.players[self.seat].wonder_side
+            ]["stages"]
+            idx = self.snapshot.players[self.seat].wonder_stages_built
+            all_plans = purchase_options(stages[idx].get("cost", {}), self.snapshot, self.seat)
+        else:
+            return []
+        return [p for p in all_plans if p != choice.payment]
+
     def _check_pending_trade(self, now):
         trade = self._pending_trade
         if trade is None:
@@ -421,13 +438,19 @@ class Session:
                     {"resource": item.resource, "qty": item.qty, "coins": item.coins},
                 )
             self._pending_trade = None
-            self._commit_choice(choice)
+            self.pending_choice["payment"] = choice.payment
+            self.pending_choice["trade_done"] = True
+            self._advance_draft()
+            self._advance_game(now)
 
     def _tick_trade(self, now):
         trade = self._pending_trade
         if trade is None:
             return
-        for (n_seat, res), req in trade["queries"].items():
+        for (n_seat, res), req in list(trade["queries"].items()):
+            if n_seat >= len(self.ring) or self.ring[n_seat] not in self.live:
+                self._advance_trade_fallback(now)
+                return
             if (n_seat, res) in self._latest_offers:
                 continue
             if now - req["sent_at"] >= TRADE_QUERY_TIMEOUT:
@@ -459,15 +482,28 @@ class Session:
                 payment=next_plan,
                 stage_index=choice.stage_index,
             )
+            self.pending_choice["payment"] = next_plan
             if next_plan.resources_bought:
                 self._start_trade_for_choice(next_choice, fallbacks, now)
             else:
                 self._pending_trade = None
-                self._commit_choice(next_choice)
-        else:
-            # No eligible supplier supplied in time -> fall back to DISCARD.
+                self.pending_choice["trade_done"] = True
+                self._advance_draft()
+                self._advance_game(now)
+        elif choice.action == "BUILD":
+            # RFC Â§7.9: committed BUILD with unresponsive suppliers falls back to DISCARD (+3 coins).
             self._pending_trade = None
-            self._commit_choice(ActionChoice(action="DISCARD", card_id=choice.card_id))
+            self.pending_choice["action"] = "DISCARD"
+            self.pending_choice["payment"] = PaymentPlan()
+            self.pending_choice["trade_done"] = True
+            self.pending_choice["voluntary_disclose"] = True
+            self._advance_draft()
+            self._advance_game(now)
+        else:
+            # RFC Â§7.9 defines the DISCARD fallback only for BUILD, not WONDER_STAGE.
+            self._pending_trade = None
+            self._emit_error("OUT_OF_PHASE", self.peer_id, "WONDER_STAGE resource trade failed")
+            self.close("PROTOCOL_VIOLATION", "Draft aborted: WONDER_STAGE resource unavailable.")
 
     # --- Draft turn & full 3-Age loop (Tasks 10-12) ---
 
@@ -502,23 +538,7 @@ class Session:
 
         cur_now = self.clock() if now is None else now
         self.now = cur_now
-
-        if choice.payment.resources_bought:
-            fallbacks = []
-            if self.snapshot is not None:
-                if choice.action == "BUILD":
-                    spec = card_info(self.snapshot.db, choice.card_id, self.age)
-                    all_plans = purchase_options(spec.get("cost", {}), self.snapshot, self.seat)
-                else:
-                    stages = self.snapshot.db.wonders[self.snapshot.players[self.seat].wonder_board][
-                        self.snapshot.players[self.seat].wonder_side
-                    ]["stages"]
-                    idx = self.snapshot.players[self.seat].wonder_stages_built
-                    all_plans = purchase_options(stages[idx].get("cost", {}), self.snapshot, self.seat)
-                fallbacks = [p for p in all_plans if p != choice.payment]
-            self._start_trade_for_choice(choice, fallbacks, cur_now)
-            return None
-
+        # Step 1 (COMMIT): always broadcast CARD_COMMIT before trading in Step 4 (RESOLVE).
         return self._commit_choice(choice)
 
     def _commit_choice(self, choice):
@@ -647,8 +667,12 @@ class Session:
                     if sender in self.turn_announces:
                         continue
                     reveal = self.turn_reveals[sender]
-                    if body["action"] != reveal["action"] or (
-                        body["action"] == "BUILD" and body.get("card_id") != reveal.get("card_id")
+                    is_trade_fallback_discard = (
+                        reveal["action"] == "BUILD" and body["action"] == "DISCARD"
+                    )
+                    if not is_trade_fallback_discard and (
+                        body["action"] != reveal["action"]
+                        or (body["action"] == "BUILD" and body.get("card_id") != reveal.get("card_id"))
                     ):
                         self._emit_error("COMMITMENT_MISMATCH", sender, "ACTION_ANNOUNCE differs from CARD_REVEAL")
                         continue
@@ -682,10 +706,23 @@ class Session:
                 self.turn_reveals[self.peer_id] = reveal_body
                 self.transport.broadcast(M.CARD_REVEAL, reveal_body)
 
-            # 2. Reveal barrier -> announce
+            # 2. Reveal barrier -> Step 4 RESOLVE (Resource Trading) -> Step 5 ANNOUNCE
             if (self.pending_choice is not None
                     and self.peer_id not in self.turn_announces
                     and self.live <= self.turn_reveals.keys()):
+                if self._pending_trade is not None:
+                    return  # Wait for RESOURCE_OFFERs or T_RESOURCE_TIMEOUT
+                if (self.pending_choice["payment"].resources_bought
+                        and not self.pending_choice.get("trade_done")):
+                    choice = ActionChoice(
+                        action=self.pending_choice["action"],
+                        card_id=self.pending_choice["card_id"],
+                        payment=self.pending_choice["payment"],
+                        stage_index=self.pending_choice["stage_index"],
+                    )
+                    self._start_trade_for_choice(choice, self._fallback_plans_for(choice), self.now)
+                    return
+
                 action = self.pending_choice["action"]
                 ann_body = {"age": self.age, "turn": self.turn, "action": action}
                 if action == "BUILD":
@@ -706,23 +743,34 @@ class Session:
                     action = ann["action"]
                     card_id = ann.get("card_id") if action == "BUILD" else None
                     payment = None
-                    if action == "BUILD" and "cost_paid" in ann:
-                        if turn_start is not None:
-                            payment = payment_from_wire(turn_start, seat, ann["cost_paid"])
-                        else:
+                    try:
+                        if self.snapshot is not None:
+                            if action == "WONDER_STAGE" and seat == self.seat and self.pending_choice is not None:
+                                payment = self.pending_choice["payment"]
+                            else:
+                                payment = resolve_turn_payment(
+                                    turn_start,
+                                    seat,
+                                    action,
+                                    card_id=card_id,
+                                    cost_paid=ann.get("cost_paid"),
+                                    stage_index=ann.get("stage_index"),
+                                )
+                            apply_action(
+                                self.snapshot,
+                                seat,
+                                action,
+                                reference=turn_start,
+                                card_id=card_id,
+                                payment=payment,
+                                stage_index=ann.get("stage_index"),
+                            )
+                        elif action == "BUILD" and "cost_paid" in ann:
                             payment = PaymentPlan(bank_coins=ann["cost_paid"]["coins"])
-                    elif action == "WONDER_STAGE" and seat == self.seat and self.pending_choice is not None:
-                        payment = self.pending_choice["payment"]
-                    if self.snapshot is not None:
-                        apply_action(
-                            self.snapshot,
-                            seat,
-                            action,
-                            reference=turn_start,
-                            card_id=card_id,
-                            payment=payment,
-                            stage_index=ann.get("stage_index"),
-                        )
+                    except ValueError as exc:
+                        self._emit_error("MALFORMED_MESSAGE", pid, str(exc))
+                        self.close("PROTOCOL_VIOLATION", f"Draft aborted: invalid action from peer {pid}.")
+                        return
                     entry = {"age": self.age, "turn": self.turn, "seat": seat, "action": action}
                     if action == "BUILD":
                         entry["card_id"] = card_id

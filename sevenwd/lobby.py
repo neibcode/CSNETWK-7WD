@@ -1,4 +1,4 @@
-"""Room-scoped presence and agreement on a local, sorted manifest."""
+﻿"""Room-scoped presence and agreement on a local, sorted manifest."""
 
 import hashlib
 import json
@@ -69,9 +69,12 @@ class Lobby:
         self._changed(now)
 
     def _voter(self, source):
-        # The shared wire sender is 0xffff, so an ambiguous endpoint cannot vote.
+        # The shared wire sender is 0xffff; match observed source first, then advertised endpoint.
         matches = [m.lobby_id for m in self.roster.values() if m.source == source]
-        return matches[0] if len(matches) == 1 else None
+        if len(matches) == 1:
+            return matches[0]
+        endpoint_matches = [m.lobby_id for m in self.roster.values() if m.endpoint == source]
+        return endpoint_matches[0] if len(endpoint_matches) == 1 else None
 
     def _ack(self, ids):
         self.emit(M.LOBBY_START_ACK, {"participants_hash": participants_hash(ids)})
@@ -118,7 +121,8 @@ class Lobby:
                 self.last_seen[member.lobby_id] = now
         elif kind == M.LOBBY_LEAVE:
             lobby_id = body["lobby_peer_id"]
-            if lobby_id != self.own_id and self._voter(source) == lobby_id:
+            voter = self._voter(source)
+            if lobby_id != self.own_id and lobby_id in self.roster and (voter is None or voter == lobby_id):
                 self._remove(lobby_id, now)
         elif kind == M.LOBBY_START_VOTE:
             ids = tuple(body["participants"])

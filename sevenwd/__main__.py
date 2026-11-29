@@ -1,4 +1,4 @@
-"""Discover 7WD peers on the LAN and chat with an agreed room."""
+﻿"""Discover 7WD peers on the LAN and chat with an agreed room."""
 
 import argparse
 import secrets
@@ -40,6 +40,8 @@ def main():
     with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lobby,
           socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as game):
         lobby.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            lobby.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         lobby.bind(("", LOBBY_PORT))
         game.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         game.bind(("", 0))

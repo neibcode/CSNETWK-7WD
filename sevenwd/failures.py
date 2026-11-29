@@ -1,4 +1,4 @@
-"""Timeout-incident bookkeeping (RFC §§10-12). Pure state; no sockets or clocks of its own.
+﻿"""Timeout-incident bookkeeping (RFC Ã‚Â§Ã‚Â§10-12). Pure state; no sockets or clocks of its own.
 
 One peer's private timeout is only an *observation*. A peer is removed globally only when
 every other live peer has independently reported the same `(offender, incident_id)`.

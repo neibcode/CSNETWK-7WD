@@ -1,4 +1,4 @@
-"""UDP wire I/O and peer transport."""
+﻿"""UDP wire I/O and peer transport."""
 
 import socket
 import time
