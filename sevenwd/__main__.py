@@ -10,9 +10,41 @@ from threading import Thread
 
 from .lobby import ANNOUNCE, JOIN_TIMEOUT, QUIET, STALE, TIMEOUT, Lobby, room_id
 from .protocol import Packet, encode
-from .session import AGE_END_TIMEOUT, COMMANDS, SEED_TIMEOUT, SCORE_TIMEOUT, TRADE_QUERY_TIMEOUT, TURN_TIMEOUT, Session
+from .session import (
+    AGE_END_TIMEOUT,
+    COMMANDS,
+    PROBE_TIMEOUT,
+    SCORE_TIMEOUT,
+    SEED_TIMEOUT,
+    TRADE_QUERY_TIMEOUT,
+    TURN_TIMEOUT,
+    Session,
+)
 from .setup import load_database
-from .transport import ACK_DELAY, BROADCAST, LOBBY_PORT, RETRY_MAX, RTO_INIT, RTO_MAX, receive_datagram, send_datagram
+from .transport import (
+    ACK_DELAY,
+    BROADCAST,
+    LOBBY_PORT,
+    RETRY_MAX,
+    RTO_INIT,
+    RTO_MAX,
+    receive_datagram,
+    send_datagram,
+)
+
+
+def _positive_float(value):
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return parsed
+
+
+def _positive_int(value):
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return parsed
 
 
 def _read_commands(commands):
@@ -25,26 +57,49 @@ def _read_commands(commands):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--name", required=True)
-    parser.add_argument("--room", required=True)
-    parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--both-sides", action="store_true",
-                        help="derive Wonder sides A/B; all peers in the room must use this option")
-    parser.add_argument("--lobby-port", type=int, default=LOBBY_PORT)
-    parser.add_argument("--ack-delay", type=float, default=ACK_DELAY)
-    parser.add_argument("--rto-init", type=float, default=RTO_INIT)
-    parser.add_argument("--rto-max", type=float, default=RTO_MAX)
-    parser.add_argument("--retry-max", type=int, default=RETRY_MAX)
-    parser.add_argument("--join-timeout", type=float, default=JOIN_TIMEOUT)
-    parser.add_argument("--seed-timeout", type=float, default=SEED_TIMEOUT)
-    parser.add_argument("--turn-timeout", type=float, default=TURN_TIMEOUT)
-    parser.add_argument("--resource-timeout", type=float, default=TRADE_QUERY_TIMEOUT)
-    parser.add_argument("--score-timeout", type=float, default=SCORE_TIMEOUT)
-    parser.add_argument("--age-end-timeout", type=float, default=AGE_END_TIMEOUT)
-    parser.add_argument("--lobby-announce-interval", type=float, default=ANNOUNCE)
-    parser.add_argument("--lobby-stale", type=float, default=STALE)
-    parser.add_argument("--lobby-quiet", type=float, default=QUIET)
-    parser.add_argument("--lobby-timeout", type=float, default=TIMEOUT)
+    parser.add_argument("--name", required=True, help="player display name")
+    parser.add_argument("--room", required=True, help="shared room code")
+    parser.add_argument("--verbose", action="store_true", help="log wire packets")
+    parser.add_argument(
+        "--both-sides",
+        action="store_true",
+        help="derive Wonder sides A/B; all peers in the room must use this option",
+    )
+
+    # RFC §10 configurable timing and transport parameters
+    parser.add_argument("--lobby-port", type=_positive_int, default=LOBBY_PORT,
+                        help=f"UDP broadcast port for lobby discovery (default: {LOBBY_PORT})")
+    parser.add_argument("--lobby-announce-interval", type=_positive_float, default=ANNOUNCE,
+                        help=f"T_LOBBY_ANNOUNCE_INTERVAL in seconds (default: {ANNOUNCE})")
+    parser.add_argument("--lobby-stale", type=_positive_float, default=STALE,
+                        help=f"T_LOBBY_STALE in seconds (default: {STALE})")
+    parser.add_argument("--lobby-quiet", type=_positive_float, default=QUIET,
+                        help=f"T_LOBBY_QUIET in seconds (default: {QUIET})")
+    parser.add_argument("--lobby-timeout", type=_positive_float, default=TIMEOUT,
+                        help=f"T_LOBBY_TIMEOUT in seconds (default: {TIMEOUT})")
+    parser.add_argument("--join-timeout", type=_positive_float, default=JOIN_TIMEOUT,
+                        help=f"T_JOIN_TIMEOUT in seconds (default: {JOIN_TIMEOUT})")
+    parser.add_argument("--seed-timeout", type=_positive_float, default=SEED_TIMEOUT,
+                        help=f"T_SEED_TIMEOUT in seconds (default: {SEED_TIMEOUT})")
+    parser.add_argument("--turn-timeout", type=_positive_float, default=TURN_TIMEOUT,
+                        help=f"T_TURN_TIMEOUT in seconds (default: {TURN_TIMEOUT})")
+    parser.add_argument("--resource-timeout", type=_positive_float, default=TRADE_QUERY_TIMEOUT,
+                        help=f"T_RESOURCE_TIMEOUT in seconds (default: {TRADE_QUERY_TIMEOUT})")
+    parser.add_argument("--age-end-timeout", type=_positive_float, default=AGE_END_TIMEOUT,
+                        help=f"AGE_END barrier timeout in seconds (default: {AGE_END_TIMEOUT})")
+    parser.add_argument("--score-timeout", type=_positive_float, default=SCORE_TIMEOUT,
+                        help=f"T_SCORE_TIMEOUT in seconds (default: {SCORE_TIMEOUT})")
+    parser.add_argument("--probe-timeout", type=_positive_float, default=PROBE_TIMEOUT,
+                        help=f"PING liveness probe timeout in seconds (default: {PROBE_TIMEOUT})")
+    parser.add_argument("--ack-delay", type=_positive_float, default=ACK_DELAY,
+                        help=f"T_ACK_DELAY in seconds (default: {ACK_DELAY})")
+    parser.add_argument("--rto-init", type=_positive_float, default=RTO_INIT,
+                        help=f"RTO_INIT in seconds (default: {RTO_INIT})")
+    parser.add_argument("--rto-max", type=_positive_float, default=RTO_MAX,
+                        help=f"RTO_MAX in seconds (default: {RTO_MAX})")
+    parser.add_argument("--retry-max", type=_positive_int, default=RETRY_MAX,
+                        help=f"RETRY_MAX consecutive timeouts (default: {RETRY_MAX})")
+
     args = parser.parse_args()
     session_id = room_id(args.room)
     lobby_id = secrets.token_hex(16)
@@ -154,6 +209,7 @@ def _run(lobby, game, session_id, presence, commands, args):
                         resource_timeout=args.resource_timeout,
                         score_timeout=args.score_timeout,
                         age_end_timeout=args.age_end_timeout,
+                        probe_timeout=args.probe_timeout,
                         transport_timings={
                             "ack_delay": args.ack_delay,
                             "rto_init": args.rto_init,
