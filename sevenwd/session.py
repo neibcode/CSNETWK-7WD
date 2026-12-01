@@ -1161,12 +1161,7 @@ class Session:
                 self._emit_error("TIMEOUT", peer_id, f"Missed Age {self.age} Turn {self.turn} barrier")
             else:
                 # Window number is fixed at 2 so every peer derives the same incident ID.
-                self._report_timeout(
-                    peer_id,
-                    f"Missed Age {self.age} Turn {self.turn} barrier twice",
-                    now,
-                    incident_id=self._barrier_incident_id(peer_id, 2),
-                )
+                self._investigate(peer_id, self._barrier_incident_id(peer_id, 2), now)
 
     def on_message(self, packet, source, now):
         self.now = now
