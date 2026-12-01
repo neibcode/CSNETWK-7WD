@@ -1,4 +1,4 @@
-"""7WD-1 datagram format and payloads."""
+﻿"""7WD-1 datagram format and payloads."""
 
 import json
 import re
@@ -13,7 +13,7 @@ MAX_DATAGRAM = 1200
 ACK = 0x01
 RETRANSMIT = 0x02
 FLAGS = ACK | RETRANSMIT
-BARE_ACK = 0  # Provisional wire type; RFC §6.2 leaves it unspecified.
+BARE_ACK = 0  # Provisional wire type; RFC Â§6.2 leaves it unspecified.
 
 
 class MessageType(IntEnum):

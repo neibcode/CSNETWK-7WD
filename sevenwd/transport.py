@@ -1,4 +1,4 @@
-"""UDP wire I/O and peer transport."""
+﻿"""UDP wire I/O and peer transport."""
 
 import socket
 import time
@@ -76,10 +76,15 @@ class Channel:
 class Transport:
     """ARQ for manifest peers. emit(raw, endpoint) returns False or raises OSError on send failure."""
 
-    def __init__(self, session_id, sender_id, endpoints, emit, *, clock=time.monotonic):
+    def __init__(self, session_id, sender_id, endpoints, emit, *, clock=time.monotonic,
+                 ack_delay=None, rto_init=None, rto_max=None, retry_max=None):
         self.session_id = session_id
         self.sender_id = sender_id
-        self.channels = {peer: Channel(endpoint) for peer, endpoint in endpoints.items()
+        self.ack_delay = ACK_DELAY if ack_delay is None else ack_delay
+        self.rto_init = RTO_INIT if rto_init is None else rto_init
+        self.rto_max = RTO_MAX if rto_max is None else rto_max
+        self.retry_max = RETRY_MAX if retry_max is None else retry_max
+        self.channels = {peer: Channel(endpoint, rto=self.rto_init) for peer, endpoint in endpoints.items()
                          if peer != sender_id}
         self.emit = emit
         self.clock = clock
@@ -168,7 +173,7 @@ class Transport:
                     channel.rtt = now - channel.probe[1]
                     channel.probe = None
                     if channel.pending is None:
-                        channel.rto = min(RTO_MAX, max(RTO_INIT, 2 * channel.rtt))
+                        channel.rto = min(self.rto_max, max(self.rto_init, 2 * channel.rtt))
             return [packet]
 
         delivered = []
@@ -181,13 +186,13 @@ class Transport:
                     channel.received += 1
                     delivered.append(channel.buffered.pop(channel.received))
             if channel.ack_deadline is None:
-                channel.ack_deadline = now + ACK_DELAY
+                channel.ack_deadline = now + self.ack_delay
 
         if (packet.flags & ACK and channel.pending is not None
                 and packet.ack == channel.pending.seq):
             channel.pending = None
             channel.timeouts = 0
-            channel.rto = RTO_INIT
+            channel.rto = self.rto_init
             self._start_next(channel, now)
         return delivered
 
@@ -197,17 +202,17 @@ class Transport:
         for peer_id, channel in self.channels.items():
             if channel.pending is not None and now >= channel.retry_at:
                 channel.timeouts += 1
-                if channel.timeouts == RETRY_MAX:
+                if channel.timeouts == self.retry_max:
                     channel.failed = True
                     channel.pending = None
                     channel.queue.clear()
                     failed.append(peer_id)
                 else:
-                    channel.rto = min(RTO_MAX, 2 * channel.rto)
+                    channel.rto = min(self.rto_max, 2 * channel.rto)
                     channel.retry_at = now + channel.rto
                     self._send_data(channel, replace(channel.pending, flags=RETRANSMIT))
             if channel.ack_deadline is not None and now >= channel.ack_deadline:
                 ack = self._packet(BARE_ACK, None, flags=ACK, ack=channel.received)
                 sent = self._emit(encode(ack), channel.endpoint)
-                channel.ack_deadline = None if sent else now + ACK_DELAY
+                channel.ack_deadline = None if sent else now + self.ack_delay
         return failed

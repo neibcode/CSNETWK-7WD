@@ -1,4 +1,4 @@
-"""Pure 7 Wonders rules: turn-start state, affordability, legal actions, and resolution."""
+﻿"""Pure 7 Wonders rules: turn-start state, affordability, legal actions, and resolution."""
 
 from __future__ import annotations
 
@@ -506,12 +506,16 @@ def apply_action(
         player.coins += DISCARD_COINS
         return []
 
+    if action not in ("BUILD", "WONDER_STAGE"):
+        raise ValueError(f"unknown action: {action!r}")
+
     # Settle bank and neighbor trade coins.
-    if plan.total_coins > player.coins:
-        raise ValueError(f"seat {seat} lacks coins for payment ({plan.total_coins} > {player.coins})")
-    player.coins -= plan.total_coins
-    for purchase in plan.resources_bought:
-        target.players[purchase.from_seat].coins += purchase.coins
+    if settle_payments:
+        if plan.total_coins > player.coins:
+            raise ValueError(f"seat {seat} lacks coins for payment ({plan.total_coins} > {player.coins})")
+        player.coins -= plan.total_coins
+        for purchase in plan.resources_bought:
+            target.players[purchase.from_seat].coins += purchase.coins
 
     if action == "BUILD":
         if card_id is None:
@@ -533,28 +537,78 @@ def apply_action(
             card_color=spec["color"],
         )
 
+    stages = target.db.wonders[player.wonder_board][player.wonder_side]["stages"]
+    expected_idx = player.wonder_stages_built
+    idx = expected_idx if stage_index is None else stage_index
+    if idx != expected_idx or idx >= len(stages):
+        raise ValueError(f"invalid Wonder stage_index {idx} for seat {seat}")
+    player.wonder_stages_built += 1
+    return _apply_effects(
+        player,
+        stages[idx].get("effects", {}),
+        ref,
+        is_wonder=True,
+    )
+
+
+def resolve_turn_payment(
+    turn_start: GameSnapshot,
+    seat: int,
+    action: str,
+    *,
+    card_id: str | None = None,
+    cost_paid: dict | None = None,
+    stage_index: int | None = None,
+) -> PaymentPlan:
+    """Validate public BUILD / WONDER_STAGE legality (including chain_from & affordability) and return PaymentPlan."""
+    if action == "DISCARD":
+        return PaymentPlan()
+    player = turn_start.players[seat]
+
+    if action == "BUILD":
+        if card_id is None:
+            raise ValueError("BUILD requires card_id")
+        if card_id in player.built:
+            raise ValueError(f"seat {seat} already built {card_id!r}")
+        spec = card_info(turn_start.db, card_id, turn_start.age)
+        wire_cost = {"coins": 0, "resources_bought": []} if cost_paid is None else cost_paid
+        plan = payment_from_wire(turn_start, seat, wire_cost)
+        if len(plan.resources_bought) != len({(i.from_seat, i.resource) for i in plan.resources_bought}):
+            raise ValueError(f"duplicate neighbor resource lines in cost_paid for {card_id!r}")
+
+        valid_plans = purchase_options(spec.get("cost", {}), turn_start, seat)
+        if plan.total_coins == 0:
+            if any(p.total_coins == 0 for p in valid_plans):
+                return PaymentPlan(bank_coins=0, resources_bought=(), method="COST")
+            if any(prereq in player.built for prereq in spec.get("chain_from", ())):
+                return PaymentPlan(bank_coins=0, resources_bought=(), method="CHAIN")
+            if player.can_use_free_build(turn_start.age):
+                return PaymentPlan(bank_coins=0, resources_bought=(), method="FREE_ABILITY")
+            raise ValueError(
+                f"zero-cost BUILD of {card_id!r} by seat {seat} has no valid chain_from or free-build ability"
+            )
+
+        norm_bought = tuple(sorted(plan.resources_bought))
+        if not any(
+            p.bank_coins == plan.bank_coins and tuple(sorted(p.resources_bought)) == norm_bought
+            for p in valid_plans
+        ):
+            raise ValueError(f"unaffordable or invalid cost_paid for BUILD {card_id!r} by seat {seat}")
+        return plan
+
     if action == "WONDER_STAGE":
-        stages = target.db.wonders[player.wonder_board][player.wonder_side]["stages"]
+        stages = turn_start.db.wonders[player.wonder_board][player.wonder_side]["stages"]
         expected_idx = player.wonder_stages_built
         idx = expected_idx if stage_index is None else stage_index
         if idx != expected_idx or idx >= len(stages):
             raise ValueError(f"invalid Wonder stage_index {idx} for seat {seat}")
-        player.wonder_stages_built += 1
-        return _apply_effects(
-            player,
-            stages[idx].get("effects", {}),
-            ref,
-            is_wonder=True,
-        )
-
-    if settle_payments:
-        if plan.total_coins > player.coins:
-            raise ValueError(f"seat {seat} lacks coins for payment ({plan.total_coins} > {player.coins})")
-        player.coins -= plan.total_coins
-        for purchase in plan.resources_bought:
-            target.players[purchase.from_seat].coins += purchase.coins
+        valid_plans = purchase_options(stages[idx].get("cost", {}), turn_start, seat)
+        if not valid_plans:
+            raise ValueError(f"seat {seat} cannot afford Wonder stage {idx}")
+        return valid_plans[0]
 
     raise ValueError(f"unknown action: {action!r}")
+
 
 def available_resource_qty(snapshot: GameSnapshot, seat: int, resource: str) -> int:
     """Count turn-start tradable production slots of `seat` that can supply `resource`."""

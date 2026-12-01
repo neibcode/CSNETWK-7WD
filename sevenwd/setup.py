@@ -1,4 +1,4 @@
-"""Deterministic deck composition, ring assignment and local dealing."""
+﻿"""Deterministic deck composition, ring assignment and local dealing."""
 
 import json
 from dataclasses import dataclass

@@ -1,4 +1,4 @@
-"""Room-scoped presence and agreement on a local, sorted manifest."""
+﻿"""Room-scoped presence and agreement on a local, sorted manifest."""
 
 import hashlib
 import json
@@ -34,17 +34,23 @@ class Member:
 
 
 class Lobby:
-    def __init__(self, session_id, presence, emit, now):
+    def __init__(self, session_id, presence, emit, now, *,
+                 announce=None, stale=None, quiet=None, timeout=None, join_timeout=None):
         self.session_id = session_id
         self.presence = presence
         self.emit = emit
+        self.announce = ANNOUNCE if announce is None else announce
+        self.stale = STALE if stale is None else stale
+        self.quiet = QUIET if quiet is None else quiet
+        self.timeout = TIMEOUT if timeout is None else timeout
+        self.join_timeout = JOIN_TIMEOUT if join_timeout is None else join_timeout
         self.own_id = presence["lobby_peer_id"]
         self.roster = {self.own_id: self._member(presence, None)}
         self.last_seen = {}
         self.changed_at = now
         self.announce_at = now
         self.vote_at = now
-        self.deadline = now + TIMEOUT
+        self.deadline = now + self.timeout
         self.final_until = None
         self.proposal = None
         self.proposal_since = now
@@ -69,9 +75,12 @@ class Lobby:
         self._changed(now)
 
     def _voter(self, source):
-        # The shared wire sender is 0xffff, so an ambiguous endpoint cannot vote.
+        # The shared wire sender is 0xffff; match observed source first, then advertised endpoint.
         matches = [m.lobby_id for m in self.roster.values() if m.source == source]
-        return matches[0] if len(matches) == 1 else None
+        if len(matches) == 1:
+            return matches[0]
+        endpoint_matches = [m.lobby_id for m in self.roster.values() if m.endpoint == source]
+        return endpoint_matches[0] if len(endpoint_matches) == 1 else None
 
     def _ack(self, ids):
         self.emit(M.LOBBY_START_ACK, {"participants_hash": participants_hash(ids)})
@@ -86,7 +95,7 @@ class Lobby:
     def _propose(self, ids, now):
         self.emit(M.LOBBY_START_VOTE, {"participants": list(ids)})
         self._agree_locally(ids, now)
-        self.vote_at = now + QUIET
+        self.vote_at = now + self.quiet
 
     def on_message(self, packet, source, now):
         if packet.session_id != self.session_id:
@@ -110,7 +119,7 @@ class Lobby:
             if member.lobby_id != self.own_id:
                 # Allow one re-proposal before admitting a late newcomer.
                 if (member.lobby_id not in self.roster and self.proposal is not None
-                        and now < self.proposal_since + 2 * QUIET):
+                        and now < self.proposal_since + 2 * self.quiet):
                     return
                 if self.roster.get(member.lobby_id) != member:
                     self.roster[member.lobby_id] = member
@@ -118,7 +127,8 @@ class Lobby:
                 self.last_seen[member.lobby_id] = now
         elif kind == M.LOBBY_LEAVE:
             lobby_id = body["lobby_peer_id"]
-            if lobby_id != self.own_id and self._voter(source) == lobby_id:
+            voter = self._voter(source)
+            if lobby_id != self.own_id and lobby_id in self.roster and (voter is None or voter == lobby_id):
                 self._remove(lobby_id, now)
         elif kind == M.LOBBY_START_VOTE:
             ids = tuple(body["participants"])
@@ -142,13 +152,13 @@ class Lobby:
             self.status = status
 
     def tick(self, now):
-        if self.closed_at is not None and now < self.closed_at + JOIN_TIMEOUT:
+        if self.closed_at is not None and now < self.closed_at + self.join_timeout:
             # A peer missing our closing ACK still needs this roster to stay fresh.
             self._announce(now)
         if not self.seeking:
             return
         for lobby_id, seen in list(self.last_seen.items()):
-            if now - seen >= STALE:
+            if now - seen >= self.stale:
                 self._remove(lobby_id, now)
         ids = tuple(sorted(self.roster))
         valid = MIN_PLAYERS <= len(ids) <= MAX_PLAYERS
@@ -157,12 +167,12 @@ class Lobby:
                 self.leave("Lobby timed out without agreement.")
         elif now >= self.deadline:
             if valid:
-                self.final_until = now + QUIET
+                self.final_until = now + self.quiet
                 self._propose(ids, now)
             else:
                 self.leave("Not enough players found." if len(ids) < MIN_PLAYERS
                            else "Room is full; choose a different room code.")
-        elif valid and now >= max(self.changed_at + QUIET, self.vote_at):
+        elif valid and now >= max(self.changed_at + self.quiet, self.vote_at):
             self._propose(ids, now)
         if self.seeking:
             self._announce(now)
@@ -170,4 +180,4 @@ class Lobby:
     def _announce(self, now):
         if now >= self.announce_at:
             self.emit(M.LOBBY_PRESENCE, self.presence)
-            self.announce_at = now + ANNOUNCE
+            self.announce_at = now + self.announce

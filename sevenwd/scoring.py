@@ -1,4 +1,4 @@
-"""Age resolution and final scoring (RFC §§7.10-7.11). Pure rules; no sockets."""
+﻿"""Age resolution and final scoring (RFC Â§Â§7.10-7.11). Pure rules; no sockets."""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ def _copied_guild_vp(snapshot: GameSnapshot, seat: int) -> int:
 
 
 def score_player(snapshot: GameSnapshot, seat: int) -> dict[str, int]:
-    """Return the seven §7.11 categories plus `total`, evaluated on final boards."""
+    """Return the seven Â§7.11 categories plus `total`, evaluated on final boards."""
     player = snapshot.players[seat]
     scores = {
         "military": military_score(player),
